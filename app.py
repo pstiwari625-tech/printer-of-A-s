@@ -325,6 +325,7 @@ PAGE_TEMPLATE = """<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Printer of A's — Upload Files</title>
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=3">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -381,33 +382,36 @@ PAGE_TEMPLATE = """<!doctype html>
     }
 
     .brand-link {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
       text-decoration: none;
       color: #FFFFFF;
     }
 
-    .brand-logo-icon {
-      width: 32px;
-      height: 32px;
-      border-radius: 8px;
-      background: #1F2023;
-      border: 1px solid var(--accent-border);
-      display: flex;
+    .brand-logo-wrap {
+      display: inline-flex;
       align-items: center;
-      justify-content: center;
-      color: var(--accent);
+      padding: 2px 0;
+      transition: transform 0.18s ease, filter 0.18s ease;
     }
 
-    .brand-title {
-      font-size: 17px;
-      font-weight: 800;
-      letter-spacing: -0.3px;
+    .brand-link:hover .brand-logo-wrap {
+      transform: translateY(-1px);
+      filter: drop-shadow(0 0 12px rgba(141, 235, 181, 0.3));
     }
 
-    .brand-title span {
-      color: var(--accent);
+    .brand-logo-img {
+      height: 42px;
+      width: auto;
+      display: block;
+    }
+
+    .footer-logo-wrap {
+      margin-bottom: 14px;
+    }
+
+    .footer-logo-wrap .brand-logo-img {
+      height: 36px;
     }
 
     nav {
@@ -1714,6 +1718,7 @@ PAGE_TEMPLATE = """<!doctype html>
       .content-card { padding: 24px 18px; }
       .content-page-wrap { margin: 20px auto 40px; }
       .nav-container { padding: 12px 18px; flex-wrap: wrap; gap: 12px; }
+      .brand-logo-img { height: 32px; }
       nav { gap: 14px; font-size: 13px; }
     }
     .content-badge {
@@ -1872,15 +1877,10 @@ PAGE_TEMPLATE = """<!doctype html>
   <!-- Header -->
   <header>
     <div class="nav-container">
-      <a class="brand-link" href="/">
-        <div class="brand-logo-icon">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="6 9 6 2 18 2 18 9"></polyline>
-            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
-            <rect x="6" y="14" width="12" height="8"></rect>
-          </svg>
+      <a class="brand-link" href="/" aria-label="Printer of A's Home">
+        <div class="brand-logo-wrap">
+          <img src="/static/logo.png?v=3" alt="Printer of A's" class="brand-logo-img">
         </div>
-        <div class="brand-title">Printer of A<span>'</span>s</div>
       </a>
       <nav>
         <a href="/pricing">Pricing</a>
@@ -1901,7 +1901,9 @@ PAGE_TEMPLATE = """<!doctype html>
   <footer class="site-footer">
     <div class="footer-container">
       <div class="footer-brand">
-        <div class="footer-brand-title">Printer of A<span>'</span>s</div>
+        <div class="brand-logo-wrap footer-logo-wrap">
+          <img src="/static/logo.png?v=3" alt="Printer of A's" class="brand-logo-img">
+        </div>
         <p class="footer-tagline">Autonomous, 24/7 human-less print kiosk. Upload from your phone, pay via UPI, and collect instant laser prints.</p>
         <div class="footer-contact-mini">
           <span>📞 <a href="tel:9696123736">9696123736</a> / <a href="tel:9589974245">9589974245</a></span>
@@ -4067,9 +4069,9 @@ def pwa_manifest():
         "orientation": "any",
         "icons": [
             {
-                "src": "https://api.iconify.design/lucide:printer.svg?color=%2310b981",
-                "sizes": "192x192 512x512",
-                "type": "image/svg+xml",
+                "src": "/static/favicon.png",
+                "sizes": "192x192",
+                "type": "image/png",
                 "purpose": "any maskable"
             }
         ]
@@ -4293,6 +4295,7 @@ def kiosk_station():
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="theme-color" content="#10B981">
   <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=3">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
@@ -4603,8 +4606,8 @@ def kiosk_station():
   <!-- Top Navigation Bar -->
   <nav class="kiosk-nav">
     <div class="kiosk-brand">
-      <div class="kiosk-brand-icon">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2"><path d="M6 9V2h12v7"></path><path d="M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2"></path><path d="M6 14h12v8H6z"></path></svg>
+      <div class="kiosk-brand-icon" style="background: transparent; box-shadow: none; overflow: hidden;">
+        <img src="/static/favicon.png?v=3" alt="Printer of A's" style="width: 100%; height: 100%; object-fit: contain; display: block;">
       </div>
       <div>
         <div class="kiosk-title">Printer of A's — Tablet Kiosk</div>
