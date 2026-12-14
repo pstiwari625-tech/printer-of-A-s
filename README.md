@@ -50,7 +50,8 @@ Add `PI_TOKEN` as an environment variable in **Vercel → Project Settings → E
 | Maximum upload size | 50 MB |
 | Maximum combined pages | 100 |
 | Copies | 1–20 |
-| Black & white | ₹2/page |
+| Black & white (single-sided) | ₹2/page |
+| Black & white (duplex) | ₹1.5/page |
 | Colour | ₹8/page |
 
 ## Raspberry Pi worker API
