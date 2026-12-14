@@ -251,6 +251,14 @@ def init_db():
             con.execute("ALTER TABLE jobs ADD COLUMN utr_number TEXT DEFAULT ''")
         if "reserved_paise_offset" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN reserved_paise_offset INTEGER DEFAULT 0")
+        if "paper_size" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN paper_size TEXT DEFAULT 'A4'")
+        if "orientation" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN orientation TEXT DEFAULT 'portrait'")
+        if "pages_per_sheet" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN pages_per_sheet INTEGER DEFAULT 1")
+        if "paper_quality" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN paper_quality TEXT DEFAULT 'normal'")
     con.close()
 
 
@@ -323,15 +331,25 @@ PAGE_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Printer of A's — Upload Files</title>
   <link rel="icon" type="image/png" href="/static/favicon.png?v=3">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/editor.css?v=1">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script>
+  <script>
+    window.PRINTER_PRICING = {
+      currency: {{ pricing_cfg['currency']|tojson }},
+      bw: {{ pricing_cfg['bw']|tojson }},
+      bw_duplex: {{ pricing_cfg['bw_duplex']|tojson }},
+      color: {{ pricing_cfg['color']|tojson }}
+    };
+  </script>
   <style>
     :root {
       --bg: #171719;
@@ -1444,6 +1462,14 @@ PAGE_TEMPLATE = """<!doctype html>
     }
 
     @media (max-width: 600px) {
+      .home-left,
+      .home-right {
+        padding: 24px 16px;
+        min-width: 0;
+      }
+      .file-item-name {
+        max-width: 100%;
+      }
       .queue-page {
         width: calc(100% - 32px);
         margin-top: 20px;
@@ -2143,14 +2169,21 @@ PAGE_TEMPLATE = """<!doctype html>
       }
     }
   </script>
+  <script defer src="/static/editor.js?v=1"></script>
 </body>
 </html>
 """
 
 
 def render_page(body_template, **ctx):
+    pricing_cfg = {
+        "currency": CURRENCY,
+        "bw": PRICE_PER_PAGE["bw"],
+        "bw_duplex": BW_DUPLEX_PRICE,
+        "color": PRICE_PER_PAGE["color"],
+    }
     body = render_template_string(body_template, **ctx)
-    return render_template_string(PAGE_TEMPLATE, body=body)
+    return render_template_string(PAGE_TEMPLATE, body=body, pricing_cfg=pricing_cfg)
 
 
 # ---------- User-Facing Routes ----------
@@ -2209,17 +2242,24 @@ def index():
 
           <!-- Selected Documents Card -->
           <div class="file-selected-card" id="file-selected-card">
+            <div class="mde-doc-header" id="mde-upload-doc-header"></div>
             <div class="file-list-scroll" id="file-list-container"></div>
-            <div class="file-card-footer">
+            <div class="mde-upload-primary-actions">
+              <button type="button" class="btn-preview-prominent btn-preview-card" onclick="previewCurrentChosenFiles(event)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                Preview Document
+              </button>
+              <button type="button" class="btn-edit-doc" onclick="window.MDE && window.MDE.openDocumentEditor()">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+                Edit Document
+              </button>
+            </div>
+            <div class="file-card-footer" style="margin-top: 12px;">
               <span class="file-summary-text" id="file-summary-text">0 documents</span>
               <div class="file-card-actions">
                 <button type="button" class="btn-add-more" onclick="triggerFilePicker()">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                   Add More
-                </button>
-                <button type="button" class="btn-preview-prominent" onclick="previewCurrentChosenFiles(event)">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-                  Print Preview
                 </button>
               </div>
             </div>
@@ -2391,66 +2431,33 @@ def index():
 
       function removeSelectedFile(index) {
         selectedFiles.splice(index, 1);
+        if (window.MDE) window.MDE.clearEditedFile();
         syncInputAndUI();
       }
 
       function syncInputAndUI() {
+        if (window.MDE) {
+          window.MDE.inspectSelectedFiles(selectedFiles);
+          return;
+        }
         const card = document.getElementById('file-selected-card');
-        const listContainer = document.getElementById('file-list-container');
-        const summaryText = document.getElementById('file-summary-text');
         const submitBtn = document.getElementById('btn-submit');
-        const submitText = document.getElementById('btn-submit-text');
-        const dropzoneText = document.getElementById('dropzone-main-text');
-
         if (selectedFiles.length === 0) {
           card.style.display = 'none';
           submitBtn.style.display = 'none';
-          dropzoneText.textContent = 'Click to choose PDFs or images, or drag them here';
           return;
         }
-
         card.style.display = 'block';
         submitBtn.style.display = 'inline-flex';
-        dropzoneText.textContent = '+ Drop or click to add more files';
-
-        listContainer.innerHTML = '';
-        let totalBytes = 0;
-
-        selectedFiles.forEach((file, index) => {
-          totalBytes += file.size;
-          const item = document.createElement('div');
-          item.className = 'file-list-item';
-
-          const sizeFormatted = file.size > 1024 * 1024 
-            ? (file.size / (1024 * 1024)).toFixed(2) + ' MB'
-            : (file.size / 1024).toFixed(1) + ' KB';
-
-          item.innerHTML = `
-            <div class="file-item-left">
-              <div class="file-mini-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                  <polyline points="14 2 14 8 20 8"></polyline>
-                </svg>
-              </div>
-              <div class="file-item-info">
-                <span class="file-item-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
-                <span class="file-item-size">${sizeFormatted}</span>
-              </div>
-            </div>
-            <button type="button" class="btn-remove-file" onclick="removeSelectedFile(${index})" title="Remove document">✕</button>
-          `;
-          listContainer.appendChild(item);
-        });
-
-        const totalFormatted = (totalBytes / (1024 * 1024)).toFixed(2) + ' MB';
-        const docLabel = selectedFiles.length === 1 ? '1 document' : `${selectedFiles.length} documents`;
-        summaryText.textContent = `${docLabel} (${totalFormatted} total) · Merged into 1 print job`;
-        submitText.textContent = `Continue with ${docLabel}`;
       }
 
       function previewCurrentChosenFiles(event) {
         if (event) event.stopPropagation();
+        if (window.MDE && window.MDE.getEditedFile()) {
+          const edited = window.MDE.getEditedFile();
+          openPdfViewer(edited, edited.name);
+          return;
+        }
         if (selectedFiles.length > 0) {
           const title = selectedFiles.length === 1 
             ? selectedFiles[0].name 
@@ -2555,11 +2562,14 @@ def index():
         stageSub.textContent = 'Preserving 300 DPI high-definition print clarity';
         statusDetail.textContent = 'Checking files...';
 
+        const editedFile = window.MDE ? window.MDE.getEditedFile() : null;
+        const filesToSend = editedFile ? [editedFile] : selectedFiles;
+
         const optimizedFiles = [];
-        for (let i = 0; i < selectedFiles.length; i++) {
-          const orig = selectedFiles[i];
-          statusDetail.textContent = `Optimizing (${i + 1}/${selectedFiles.length}): ${orig.name}`;
-          const optPct = Math.round(((i + 1) / selectedFiles.length) * 20);
+        for (let i = 0; i < filesToSend.length; i++) {
+          const orig = filesToSend[i];
+          statusDetail.textContent = `Optimizing (${i + 1}/${filesToSend.length}): ${orig.name}`;
+          const optPct = Math.round(((i + 1) / filesToSend.length) * 20);
           progressFill.style.width = `${optPct}%`;
           percentageText.textContent = `${optPct}%`;
           const opt = await optimizeFileForPrint(orig);
@@ -2574,6 +2584,16 @@ def index():
 
         const fd = new FormData();
         optimizedFiles.forEach(f => fd.append('files', f, f.name));
+        if (editedFile && window.MDE) {
+          const ps = window.MDE.getPrintSettings();
+          fd.append('color', ps.color);
+          fd.append('copies', String(ps.copies));
+          if (ps.sides === 'double') fd.append('duplex', '1');
+          fd.append('paper_size', ps.paperSize);
+          fd.append('orientation', ps.orientation);
+          fd.append('pages_per_sheet', String(ps.pagesPerSheet));
+          fd.append('paper_quality', ps.quality);
+        }
 
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/upload', true);
@@ -2682,15 +2702,418 @@ def index():
         }
       }
     </script>
+
+    <!-- Full-Screen Mobile Document Editor & Print Customization -->
+    <dialog id="mde-dialog" class="mde-dialog" aria-labelledby="mde-doc-name">
+      <!-- SCREEN 1: Document Editor -->
+      <div id="mde-screen-editor" class="mde-screen is-active">
+        <header class="mde-topbar">
+          <button type="button" id="mde-btn-back" class="mde-icon-btn" aria-label="Back to Upload">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          </button>
+          <div class="mde-title-wrap">
+            <div id="mde-doc-name" class="mde-doc-name">Document</div>
+            <div id="mde-save-status" class="mde-save-status">Saved</div>
+          </div>
+          <div class="mde-topbar-actions">
+            <button type="button" id="mde-btn-undo" class="mde-icon-btn" aria-label="Undo" disabled title="Undo">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 7v6h6"></path><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path></svg>
+            </button>
+            <button type="button" id="mde-btn-redo" class="mde-icon-btn" aria-label="Redo" disabled title="Redo">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 7v6h-6"></path><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"></path></svg>
+            </button>
+            <button type="button" id="mde-btn-top-more" class="mde-icon-btn" aria-label="More options" title="More options">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="5" r="1.5"></circle><circle cx="12" cy="12" r="1.5"></circle><circle cx="12" cy="19" r="1.5"></circle></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="mde-workspace">
+          <!-- Main Preview -->
+          <div class="mde-preview-pane">
+            <div class="mde-preview-viewport" id="mde-preview-viewport">
+              <div class="mde-preview-stage" id="mde-preview-stage">
+                <canvas id="mde-preview-canvas" class="mde-preview-canvas"></canvas>
+                <span class="mde-excluded-watermark">NOT SELECTED FOR PRINT</span>
+              </div>
+              <div class="mde-preview-loading" id="mde-preview-loading">
+                <div class="spinner"></div>
+                <span>Rendering page...</span>
+              </div>
+            </div>
+            <div class="mde-preview-controls">
+              <div class="mde-nav-group">
+                <button type="button" id="mde-btn-prev" class="mde-ctrl-btn" aria-label="Previous page">‹</button>
+                <span id="mde-page-indicator" class="mde-page-indicator">Page 1 of 1</span>
+                <button type="button" id="mde-btn-next" class="mde-ctrl-btn" aria-label="Next page">›</button>
+              </div>
+              <div class="mde-zoom-group">
+                <button type="button" id="mde-btn-zoom-out" class="mde-ctrl-btn" aria-label="Zoom out">−</button>
+                <button type="button" id="mde-zoom-label" class="mde-zoom-label" title="Reset zoom">100%</button>
+                <button type="button" id="mde-btn-zoom-in" class="mde-ctrl-btn" aria-label="Zoom in">+</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Thumbnail Strip (Bottom on mobile, Left Sidebar on desktop) -->
+          <div class="mde-thumb-section">
+            <div class="mde-thumb-bar">
+              <div class="mde-thumb-bar-left">
+                <button type="button" id="mde-btn-select-mode" class="mde-pill-btn">Select Pages</button>
+                <span id="mde-selected-count" class="mde-selected-count">0 of 0 selected</span>
+              </div>
+              <button type="button" id="mde-btn-pages-to-print" class="mde-pill-btn is-accent">Select Pages to Print</button>
+            </div>
+            <div class="mde-thumb-strip" id="mde-thumb-strip" role="region" aria-label="Document page thumbnails" tabindex="0"></div>
+          </div>
+        </div>
+
+        <!-- Bottom Editing Toolbar + Sticky Continue CTA -->
+        <div class="mde-bottom-dock">
+          <div class="mde-toolbar-grid">
+            <button type="button" id="mde-tool-crop" class="mde-tool-btn">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M6.13 1L6 16a2 2 0 0 0 2 2h15"></path><path d="M1 6.13L16 6a2 2 0 0 1 2 2v15"></path></svg>
+              <span>Crop</span>
+            </button>
+            <button type="button" id="mde-tool-filters" class="mde-tool-btn">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="12" cy="12" r="9"></circle><path d="M12 3v18"></path><path d="M12 8l6-3"></path><path d="M12 13l7-3.5"></path><path d="M12 18l5-2.5"></path></svg>
+              <span>Filters</span>
+            </button>
+            <button type="button" id="mde-tool-rotate" class="mde-tool-btn">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 2v6h-6"></path><path d="M21 13a9 9 0 1 1-3-7.7L21 8"></path></svg>
+              <span>Rotate</span>
+            </button>
+            <button type="button" id="mde-tool-more" class="mde-tool-btn">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="5" cy="12" r="1.5"></circle><circle cx="12" cy="12" r="1.5"></circle><circle cx="19" cy="12" r="1.5"></circle></svg>
+              <span>More</span>
+            </button>
+          </div>
+          <button type="button" id="mde-btn-continue-settings" class="mde-primary-cta">Continue to Print Settings →</button>
+        </div>
+      </div>
+
+      <!-- SCREEN 2: Mobile Print Settings -->
+      <div id="mde-screen-settings" class="mde-screen">
+        <header class="mde-topbar">
+          <button type="button" id="mde-btn-settings-back" class="mde-icon-btn" aria-label="Back to Editor">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          </button>
+          <div class="mde-title-wrap">
+            <div class="mde-doc-name">Print Settings</div>
+            <div class="mde-save-status">Customize layout &amp; copies</div>
+          </div>
+        </header>
+
+        <div class="mde-settings-scroll">
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Paper Size</span></div>
+            <div class="mde-seg-group">
+              <button type="button" class="mde-seg-btn" data-setting="paperSize" data-value="A4">A4</button>
+              <button type="button" class="mde-seg-btn" data-setting="paperSize" data-value="A3">A3</button>
+              <button type="button" class="mde-seg-btn" data-setting="paperSize" data-value="Letter">Letter</button>
+            </div>
+          </div>
+
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Colour</span></div>
+            <div class="mde-seg-group">
+              <button type="button" class="mde-seg-btn" data-setting="color" data-value="bw">Black &amp; White ({{ cur }}{{ p['bw'] }}/pg)</button>
+              <button type="button" class="mde-seg-btn" data-setting="color" data-value="color">Colour ({{ cur }}{{ p['color'] }}/pg)</button>
+            </div>
+          </div>
+
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Printing Sides</span></div>
+            <div class="mde-seg-group">
+              <button type="button" class="mde-seg-btn" data-setting="sides" data-value="single">Single-sided</button>
+              <button type="button" class="mde-seg-btn" data-setting="sides" data-value="double">Double-sided (B&amp;W {{ cur }}{{ p_duplex_bw }})</button>
+            </div>
+          </div>
+
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Orientation</span></div>
+            <div class="mde-seg-group">
+              <button type="button" class="mde-seg-btn" data-setting="orientation" data-value="portrait">Portrait</button>
+              <button type="button" class="mde-seg-btn" data-setting="orientation" data-value="landscape">Landscape</button>
+            </div>
+          </div>
+
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Copies</span><span>1 – 20</span></div>
+            <div class="mde-stepper">
+              <button type="button" id="mde-copies-minus" class="mde-stepper-btn" aria-label="Decrease copies">−</button>
+              <span id="mde-copies-val" class="mde-stepper-val">1</span>
+              <button type="button" id="mde-copies-plus" class="mde-stepper-btn" aria-label="Increase copies">+</button>
+            </div>
+          </div>
+
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Pages Per Sheet</span></div>
+            <div class="mde-seg-group" style="grid-template-columns: repeat(4, 1fr);">
+              <button type="button" class="mde-seg-btn" data-setting="pagesPerSheet" data-value="1">1</button>
+              <button type="button" class="mde-seg-btn" data-setting="pagesPerSheet" data-value="2">2</button>
+              <button type="button" class="mde-seg-btn" data-setting="pagesPerSheet" data-value="4">4</button>
+              <button type="button" class="mde-seg-btn" data-setting="pagesPerSheet" data-value="6">6</button>
+            </div>
+          </div>
+
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Paper Quality</span></div>
+            <div class="mde-seg-group">
+              <button type="button" class="mde-seg-btn" data-setting="quality" data-value="normal">Normal</button>
+              <button type="button" class="mde-seg-btn" data-setting="quality" data-value="high">High</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mde-sticky-summary">
+          <div class="mde-summary-row">
+            <span id="mde-settings-summary-meta" class="mde-summary-meta">1 page × 1 copy</span>
+            <span id="mde-settings-summary-price" class="mde-summary-price">{{ cur }}0.00</span>
+          </div>
+          <button type="button" id="mde-btn-preview-confirm" class="mde-primary-cta">Preview &amp; Confirm →</button>
+        </div>
+      </div>
+
+      <!-- SCREEN 3: Final Print Preview & Confirmation -->
+      <div id="mde-screen-confirm" class="mde-screen">
+        <header class="mde-topbar">
+          <button type="button" id="mde-btn-confirm-back" class="mde-icon-btn" aria-label="Back to Settings">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          </button>
+          <div class="mde-title-wrap">
+            <div class="mde-doc-name">Final Print Preview</div>
+            <div class="mde-save-status">Review before payment</div>
+          </div>
+        </header>
+
+        <div class="mde-settings-scroll">
+          <div class="mde-setting-card">
+            <table class="mde-confirm-table">
+              <tbody id="mde-confirm-summary-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="mde-sticky-summary">
+          <div class="mde-summary-row">
+            <span class="mde-summary-meta" style="font-weight:700; color:#FFFFFF;">Estimated Total Cost</span>
+            <span id="mde-confirm-total-price" class="mde-summary-price">{{ cur }}0.00</span>
+          </div>
+          <div class="mde-btn-row">
+            <button type="button" id="mde-btn-edit-settings" class="mde-secondary-cta">Edit Settings</button>
+            <button type="button" id="mde-btn-confirm-order" class="mde-primary-cta">Confirm Print Order</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Crop Dialog -->
+    <dialog id="mde-crop-dialog" class="mde-sheet-dialog is-fullscreen" aria-labelledby="mde-crop-title">
+      <div class="mde-sheet-header">
+        <h2 id="mde-crop-title" class="mde-sheet-title">Crop Page Margins</h2>
+        <button type="button" id="mde-crop-reset" class="mde-pill-btn">Reset</button>
+      </div>
+      <div class="mde-crop-stage-wrap">
+        <div class="mde-crop-box-container" id="mde-crop-container">
+          <canvas id="mde-crop-canvas" class="mde-crop-canvas"></canvas>
+          <div class="mde-crop-overlay">
+            <div class="mde-crop-rect" id="mde-crop-rect">
+              <div class="mde-crop-handle" data-handle="nw" style="left:0%; top:0%;" aria-label="Top-left crop handle"></div>
+              <div class="mde-crop-handle" data-handle="ne" style="left:100%; top:0%;" aria-label="Top-right crop handle"></div>
+              <div class="mde-crop-handle" data-handle="sw" style="left:0%; top:100%;" aria-label="Bottom-left crop handle"></div>
+              <div class="mde-crop-handle" data-handle="se" style="left:100%; top:100%;" aria-label="Bottom-right crop handle"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="mde-sheet-footer">
+        <div class="mde-btn-row">
+          <button type="button" id="mde-crop-apply-current" class="mde-secondary-cta">Apply to This Page</button>
+          <button type="button" id="mde-crop-apply-selected" class="mde-primary-cta">Apply to Selected</button>
+        </div>
+        <button type="button" id="mde-crop-cancel" class="mde-secondary-cta">Cancel</button>
+      </div>
+    </dialog>
+
+    <!-- Filters Bottom Sheet -->
+    <dialog id="mde-filter-dialog" class="mde-sheet-dialog" closedby="any" aria-labelledby="mde-filter-title">
+      <div class="mde-sheet-handle"></div>
+      <div class="mde-sheet-header">
+        <h2 id="mde-filter-title" class="mde-sheet-title">Page Filters</h2>
+        <button type="button" id="mde-filter-cancel" class="mde-pill-btn">Cancel</button>
+      </div>
+      <div class="mde-sheet-body">
+        <div class="mde-scope-row">
+          <span style="font-size:13px; font-weight:700;">Apply to:</span>
+          <div class="mde-scope-pills">
+            <button type="button" id="mde-filter-scope-current" class="mde-pill-btn is-active">This Page</button>
+            <button type="button" id="mde-filter-scope-selected" class="mde-pill-btn">Selected</button>
+          </div>
+        </div>
+        <div class="mde-filter-grid">
+          <button type="button" class="mde-filter-card" data-filter="original">
+            <img id="mde-filter-preview-original" class="mde-filter-thumb" alt="Original">
+            <span class="mde-filter-name">Original</span>
+          </button>
+          <button type="button" class="mde-filter-card" data-filter="bw">
+            <img id="mde-filter-preview-bw" class="mde-filter-thumb" alt="Black & White">
+            <span class="mde-filter-name">Black &amp; White</span>
+          </button>
+          <button type="button" class="mde-filter-card" data-filter="grayscale">
+            <img id="mde-filter-preview-grayscale" class="mde-filter-thumb" alt="Grayscale">
+            <span class="mde-filter-name">Grayscale</span>
+          </button>
+          <button type="button" class="mde-filter-card" data-filter="high-contrast">
+            <img id="mde-filter-preview-high-contrast" class="mde-filter-thumb" alt="High Contrast">
+            <span class="mde-filter-name">High Contrast</span>
+          </button>
+        </div>
+      </div>
+      <div class="mde-sheet-footer">
+        <div class="mde-btn-row">
+          <button type="button" id="mde-filter-reset" class="mde-secondary-cta">Reset</button>
+          <button type="button" id="mde-filter-apply" class="mde-primary-cta">Apply Filter</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Rotate Bottom Sheet -->
+    <dialog id="mde-rotate-dialog" class="mde-sheet-dialog" closedby="any" aria-labelledby="mde-rotate-title">
+      <div class="mde-sheet-handle"></div>
+      <div class="mde-sheet-header">
+        <h2 id="mde-rotate-title" class="mde-sheet-title">Rotate Page</h2>
+        <button type="button" id="mde-rotate-done" class="mde-pill-btn is-accent">Done</button>
+      </div>
+      <div class="mde-sheet-body">
+        <div class="mde-scope-row">
+          <span style="font-size:13px; font-weight:700;">Rotate:</span>
+          <div class="mde-scope-pills">
+            <button type="button" id="mde-rotate-scope-current" class="mde-pill-btn is-active">This Page</button>
+            <button type="button" id="mde-rotate-scope-selected" class="mde-pill-btn">Selected</button>
+          </div>
+        </div>
+        <div class="mde-rotate-grid">
+          <button type="button" id="mde-rot-ccw" class="mde-action-tile">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
+            <span>90° Left</span>
+          </button>
+          <button type="button" id="mde-rot-cw" class="mde-action-tile">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path></svg>
+            <span>90° Right</span>
+          </button>
+          <button type="button" id="mde-rot-180" class="mde-action-tile">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
+            <span>180° Flip</span>
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- More Options Bottom Sheet -->
+    <dialog id="mde-more-dialog" class="mde-sheet-dialog" closedby="any" aria-labelledby="mde-more-title">
+      <div class="mde-sheet-handle"></div>
+      <div class="mde-sheet-header">
+        <h2 id="mde-more-title" class="mde-sheet-title">More Actions</h2>
+        <button type="button" id="mde-more-close" class="mde-pill-btn">Close</button>
+      </div>
+      <div class="mde-sheet-body">
+        <div class="mde-menu-list">
+          <button type="button" id="mde-more-reorder" class="mde-menu-item"><span>Reorder Pages</span><span>↕</span></button>
+          <button type="button" id="mde-more-duplicate" class="mde-menu-item"><span>Duplicate Current Page</span><span>⧉</span></button>
+          <button type="button" id="mde-more-reset-page" class="mde-menu-item"><span>Reset Current Page</span><span>↺</span></button>
+          <button type="button" id="mde-more-save-exit" class="mde-menu-item"><span>Save Edits &amp; Back to Upload Card</span><span>✓</span></button>
+          <button type="button" id="mde-more-delete-current" class="mde-menu-item is-danger"><span>Delete Current Page</span><span>🗑</span></button>
+          <button type="button" id="mde-more-reset-all" class="mde-menu-item is-danger"><span>Reset All Edits</span><span>⚠</span></button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Reorder Pages Sheet -->
+    <dialog id="mde-reorder-dialog" class="mde-sheet-dialog is-fullscreen" aria-labelledby="mde-reorder-title">
+      <div class="mde-sheet-header">
+        <h2 id="mde-reorder-title" class="mde-sheet-title">Reorder Pages</h2>
+        <button type="button" id="mde-reorder-done" class="mde-pill-btn is-accent">Done</button>
+      </div>
+      <div class="mde-sheet-body">
+        <div id="mde-reorder-list" class="mde-reorder-list"></div>
+      </div>
+    </dialog>
+
+    <!-- Pages to Print Full-Screen Panel -->
+    <dialog id="mde-pages-dialog" class="mde-sheet-dialog is-fullscreen" aria-labelledby="mde-pages-title">
+      <div class="mde-sheet-header">
+        <div>
+          <h2 id="mde-pages-title" class="mde-sheet-title">Pages to Print</h2>
+          <div id="mde-pages-summary" style="font-size:12px; color:var(--accent); font-weight:700; margin-top:2px;">0 of 0 pages selected</div>
+        </div>
+        <button type="button" id="mde-pages-close" class="mde-pill-btn">Close</button>
+      </div>
+      <div class="mde-sheet-body">
+        <div class="mde-mode-pills">
+          <button type="button" class="mde-mode-btn" data-mode="all">All Pages</button>
+          <button type="button" class="mde-mode-btn" data-mode="odd">Odd Pages Only</button>
+          <button type="button" class="mde-mode-btn" data-mode="even">Even Pages Only</button>
+          <button type="button" class="mde-mode-btn" data-mode="custom">Custom Page Range</button>
+          <button type="button" class="mde-mode-btn" data-mode="exclude">Exclude Pages</button>
+          <button type="button" class="mde-mode-btn" data-mode="visual">Visual Selection</button>
+        </div>
+
+        <div id="mde-custom-range-wrap" class="mde-range-box" style="display:none;">
+          <label for="mde-custom-range-input" style="font-size:13px; font-weight:700; color:#FFFFFF;">Pages to Print (e.g. 1-5, 8, 10-15)</label>
+          <input type="text" id="mde-custom-range-input" class="mde-range-input" placeholder="e.g. 1-5, 8, 10-15" inputmode="text">
+        </div>
+
+        <div id="mde-exclude-range-wrap" class="mde-range-box" style="display:none;">
+          <label for="mde-exclude-range-input" style="font-size:13px; font-weight:700; color:#FFFFFF;">Pages to Exclude (e.g. 3, 7, 12-14)</label>
+          <input type="text" id="mde-exclude-range-input" class="mde-range-input" placeholder="e.g. 3, 7, 12-14" inputmode="text">
+        </div>
+
+        <div id="mde-pages-range-error" class="mde-range-error"></div>
+
+        <div style="display:flex; gap:8px; margin-bottom:14px;">
+          <button type="button" id="mde-pages-invert" class="mde-pill-btn" style="flex:1; justify-content:center;">Invert Selection</button>
+          <button type="button" id="mde-pages-clear" class="mde-pill-btn" style="flex:1; justify-content:center;">Clear Selection</button>
+        </div>
+
+        <div id="mde-visual-grid" class="mde-visual-grid"></div>
+      </div>
+      <div class="mde-sheet-footer">
+        <button type="button" id="mde-pages-apply" class="mde-primary-cta">Apply Selection</button>
+      </div>
+    </dialog>
+
+    <!-- Confirmation Dialog (Delete / Unsaved) -->
+    <dialog id="mde-confirm-dialog" class="mde-confirm-dialog" aria-labelledby="mde-confirm-title">
+      <h2 id="mde-confirm-title" style="font-size:17px; font-weight:800; margin-bottom:8px;">Confirm</h2>
+      <p id="mde-confirm-msg" style="font-size:13.5px; color:var(--text-muted); margin-bottom:18px; line-height:1.5;"></p>
+      <form method="dialog" class="mde-btn-row">
+        <button type="submit" id="mde-confirm-cancel" value="cancel" class="mde-secondary-cta" autofocus>Cancel</button>
+        <button type="submit" id="mde-confirm-ok" value="confirm" class="mde-primary-cta">Confirm</button>
+      </form>
+    </dialog>
     """, cur=CURRENCY, p=PRICE_PER_PAGE, p_duplex_bw=BW_DUPLEX_PRICE, error=request.args.get("error"), wa_bot_number=WHATSAPP_BOT_NUMBER)
 
 
-def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, color="bw", duplex=0, notes=""):
+def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, color="bw", duplex=0, notes="",
+                       paper_size="A4", orientation="portrait", pages_per_sheet=1, paper_quality="normal"):
     """Persists a finalized PDF job to SQLite, Supabase DB, and Supabase Storage."""
     if color not in PRICE_PER_PAGE:
         color = "bw"
     copies = max(1, min(20, int(copies)))
     duplex = 1 if duplex else 0
+    if paper_size not in ("A4", "A3", "Letter"):
+        paper_size = "A4"
+    if orientation not in ("portrait", "landscape"):
+        orientation = "portrait"
+    try:
+        pages_per_sheet = int(pages_per_sheet)
+        if pages_per_sheet not in (1, 2, 4, 6):
+            pages_per_sheet = 1
+    except (ValueError, TypeError):
+        pages_per_sheet = 1
+    if paper_quality not in ("normal", "high"):
+        paper_quality = "normal"
 
     offset = calculate_paise_offset(job_id)
     calculated_amount = price(pages, copies, color, duplex=duplex, offset=offset)
@@ -2699,16 +3122,17 @@ def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, colo
     con = get_db()
     with con:
         con.execute(
-            """INSERT INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset, paper_size, orientation, pages_per_sheet, paper_quality)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 job_id, display_name, stored, pages, copies, color,
                 duplex, calculated_amount, "pending_payment",
-                created_iso, notes, "", offset
+                created_iso, notes, "", offset,
+                paper_size, orientation, pages_per_sheet, paper_quality
             )
         )
 
-    # Sync with Supabase so Termux / Kiosk listeners know about it
+    # Sync with Supabase using existing Supabase schema columns
     supabase_sync_job({
         "id": job_id, "filename": display_name, "stored": stored,
         "pages": pages, "copies": copies, "color": color, "duplex": duplex,
@@ -2794,10 +3218,19 @@ def upload():
     except ValueError:
         copies = 1
     duplex = 1 if request.form.get("duplex") else 0
+    paper_size = request.form.get("paper_size", "A4")
+    orientation = request.form.get("orientation", "portrait")
+    pages_per_sheet = request.form.get("pages_per_sheet", 1)
+    paper_quality = request.form.get("paper_quality", "normal")
+    custom_notes = (request.form.get("custom_notes") or "").strip()
+    if custom_notes:
+        notes = f"{notes} · {custom_notes}" if notes else custom_notes
 
     finalize_print_job(
         job_id, display_name, stored, path, pages,
-        copies=copies, color=color, duplex=duplex, notes=notes
+        copies=copies, color=color, duplex=duplex, notes=notes,
+        paper_size=paper_size, orientation=orientation,
+        pages_per_sheet=pages_per_sheet, paper_quality=paper_quality
     )
 
     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -2921,8 +3354,9 @@ def job(job_id):
       <table class="data-table">
         <tr><th>Job ID</th><td><code>{{ j['id'] }}</code></td></tr>
         {% if j['notes'] %}
-        <tr><th>Included Documents</th><td>{{ j['notes'] }}</td></tr>
+        <tr><th>Print Details</th><td>{{ j['notes'] }}</td></tr>
         {% endif %}
+        <tr><th>Paper &amp; Layout</th><td>{{ j['paper_size'] or 'A4' }} · {{ (j['orientation'] or 'portrait')|capitalize }} · {{ j['pages_per_sheet'] or 1 }}/sheet · {{ (j['paper_quality'] or 'normal')|capitalize }}</td></tr>
         <tr><th>Document Pages</th><td>{{ j['pages'] }} pages</td></tr>
         <tr><th>Unit Rate</th><td id="display-rate">{{ cur }}{{ rate }} / page</td></tr>
         <tr class="total-row"><th>Total Payable</th><td id="display-total">{{ cur }}{{ '%.2f'|format(j['amount']) }}</td></tr>
@@ -4136,6 +4570,10 @@ def next_job():
         "copies": row["copies"],
         "color": row["color"],
         "duplex": bool(row["duplex"]),
+        "paper_size": row["paper_size"] if "paper_size" in row.keys() and row["paper_size"] else "A4",
+        "orientation": row["orientation"] if "orientation" in row.keys() and row["orientation"] else "portrait",
+        "pages_per_sheet": row["pages_per_sheet"] if "pages_per_sheet" in row.keys() and row["pages_per_sheet"] else 1,
+        "paper_quality": row["paper_quality"] if "paper_quality" in row.keys() and row["paper_quality"] else "normal",
         "notes": row["notes"] if "notes" in row.keys() else "",
         "file_url": file_url
     })
