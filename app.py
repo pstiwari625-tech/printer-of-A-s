@@ -4,6 +4,7 @@ Run:  .venv/bin/python3 app.py
 Open: http://localhost:5001
 """
 import os
+import shutil
 import sqlite3
 import uuid
 import json
@@ -48,8 +49,10 @@ import cashfree_helper
 
 RUNTIME_DIR = "/tmp" if os.environ.get("VERCEL") else BASE
 UPLOADS = os.path.join(RUNTIME_DIR, "uploads")
+ITEMS_DIR = os.path.join(UPLOADS, "items")
 DB = os.path.join(RUNTIME_DIR, "jobs.db")
 os.makedirs(UPLOADS, exist_ok=True)
+os.makedirs(ITEMS_DIR, exist_ok=True)
 
 CURRENCY = "₹"
 PRICE_PER_PAGE = {"bw": 2.0, "color": 8.0}
@@ -131,8 +134,11 @@ def supabase_request(endpoint, method="GET", data=None):
         return None
 
 
+_WA_EXTENDED_COLS = ("wa_phone", "wa_notified", "items_json")
+
+
 def supabase_sync_job(job_dict):
-    """Syncs print job to Supabase so phone listener can reconcile it."""
+    """Syncs print job to Supabase with automatic fallback if optional columns are absent."""
     payload = {
         "id": job_dict["id"],
         "filename": job_dict.get("filename", ""),
@@ -145,19 +151,39 @@ def supabase_sync_job(job_dict):
         "reserved_paise_offset": int(job_dict.get("reserved_paise_offset", 0)),
         "status": job_dict.get("status", "pending_payment"),
         "created": job_dict.get("created", datetime.now(timezone.utc).isoformat()),
-        "notes": job_dict.get("notes", "")
+        "notes": job_dict.get("notes", ""),
+        "wa_phone": job_dict.get("wa_phone", ""),
+        "wa_notified": int(job_dict.get("wa_notified", 0)),
+        "items_json": job_dict.get("items_json", "[]")
     }
-    return supabase_request("jobs", method="POST", data=payload)
+    res = supabase_request("jobs", method="POST", data=payload)
+    if res is None and SUPABASE_URL and SUPABASE_KEY:
+        core_payload = {k: v for k, v in payload.items() if k not in _WA_EXTENDED_COLS}
+        return supabase_request("jobs", method="POST", data=core_payload)
+    return res
+
+
+def supabase_patch_job(job_id, fields):
+    """Patches a Supabase job row, falling back to core columns if extended ones aren't migrated."""
+    if not SUPABASE_URL or not SUPABASE_KEY or not fields:
+        return None
+    res = supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data=fields)
+    if res is None and any(k in _WA_EXTENDED_COLS for k in fields):
+        core_fields = {k: v for k, v in fields.items() if k not in _WA_EXTENDED_COLS}
+        if core_fields:
+            return supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data=core_fields)
+    return res
 
 
 # ---------- Supabase Storage Bucket Helpers ----------
 SUPABASE_STORAGE_BUCKET = "print-jobs"
 
-def supabase_upload_pdf(job_id, file_path):
-    """Uploads the merged PDF to Supabase Storage bucket 'print-jobs'."""
+
+def supabase_upload_object(storage_key, file_path):
+    """Uploads a PDF file to Supabase Storage bucket 'print-jobs' under storage_key."""
     if not SUPABASE_URL or not SUPABASE_KEY or not os.path.exists(file_path):
         return False
-    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_STORAGE_BUCKET}/{job_id}.pdf"
+    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_STORAGE_BUCKET}/{storage_key}"
     headers = {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
@@ -169,18 +195,18 @@ def supabase_upload_pdf(job_id, file_path):
             pdf_bytes = f.read()
         req = urllib.request.Request(url, data=pdf_bytes, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=15) as resp:
-            print(f"[SUPABASE STORAGE] Successfully uploaded {job_id}.pdf ({len(pdf_bytes)} bytes)")
+            print(f"[SUPABASE STORAGE] Uploaded {storage_key} ({len(pdf_bytes)} bytes)")
             return True
     except Exception as e:
-        print(f"[SUPABASE STORAGE UPLOAD ERROR] {job_id}: {e}")
+        print(f"[SUPABASE STORAGE UPLOAD ERROR] {storage_key}: {e}")
         return False
 
 
-def supabase_download_pdf(job_id, dest_path):
-    """Restores PDF from Supabase Storage if local container restarted."""
+def supabase_download_object(storage_key, dest_path):
+    """Downloads a PDF object from Supabase Storage into dest_path."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return False
-    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_STORAGE_BUCKET}/{job_id}.pdf"
+    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_STORAGE_BUCKET}/{storage_key}"
     headers = {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}"
@@ -192,16 +218,16 @@ def supabase_download_pdf(job_id, dest_path):
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
             with open(dest_path, "wb") as f:
                 f.write(data)
-            print(f"[SUPABASE STORAGE] Restored {job_id}.pdf from cloud ({len(data)} bytes)")
+            print(f"[SUPABASE STORAGE] Restored {storage_key} ({len(data)} bytes)")
             return True
     except Exception as e:
-        print(f"[SUPABASE STORAGE DOWNLOAD ERROR] {job_id}: {e}")
+        print(f"[SUPABASE STORAGE DOWNLOAD ERROR] {storage_key}: {e}")
         return False
 
 
-def supabase_delete_pdf(job_id):
-    """Permanently purges PDF from Supabase Storage bucket once printing is done."""
-    if not SUPABASE_URL or not SUPABASE_KEY:
+def supabase_delete_objects(prefixes):
+    """Deletes one or more object keys from Supabase Storage bucket."""
+    if not SUPABASE_URL or not SUPABASE_KEY or not prefixes:
         return False
     url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_STORAGE_BUCKET}"
     headers = {
@@ -209,15 +235,30 @@ def supabase_delete_pdf(job_id):
         "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json"
     }
-    payload = json.dumps({"prefixes": [f"{job_id}.pdf"]}).encode("utf-8")
+    payload = json.dumps({"prefixes": list(prefixes)}).encode("utf-8")
     try:
         req = urllib.request.Request(url, data=payload, headers=headers, method="DELETE")
         with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"[SUPABASE STORAGE] Permanently purged {job_id}.pdf for user privacy")
+            print(f"[SUPABASE STORAGE] Purged {len(prefixes)} object(s) for privacy")
             return True
     except Exception as e:
-        print(f"[SUPABASE STORAGE PURGE ERROR] {job_id}: {e}")
+        print(f"[SUPABASE STORAGE PURGE ERROR] {prefixes}: {e}")
         return False
+
+
+def supabase_upload_pdf(job_id, file_path):
+    """Uploads the merged PDF to Supabase Storage bucket 'print-jobs'."""
+    return supabase_upload_object(f"{job_id}.pdf", file_path)
+
+
+def supabase_download_pdf(job_id, dest_path):
+    """Restores PDF from Supabase Storage if local container restarted."""
+    return supabase_download_object(f"{job_id}.pdf", dest_path)
+
+
+def supabase_delete_pdf(job_id):
+    """Permanently purges PDF from Supabase Storage bucket once printing is done."""
+    return supabase_delete_objects([f"{job_id}.pdf"])
 
 
 # ---------- database management ----------
@@ -242,7 +283,8 @@ def init_db():
             id TEXT PRIMARY KEY, filename TEXT, stored TEXT, pages INTEGER,
             copies INTEGER, color TEXT, duplex INTEGER, amount REAL,
             status TEXT, created TEXT, notes TEXT DEFAULT '',
-            utr_number TEXT DEFAULT '', reserved_paise_offset INTEGER DEFAULT 0)""")
+            utr_number TEXT DEFAULT '', reserved_paise_offset INTEGER DEFAULT 0,
+            wa_phone TEXT DEFAULT '', wa_notified INTEGER DEFAULT 0, items_json TEXT DEFAULT '[]')""")
         columns = [c[1] for c in con.execute("PRAGMA table_info(jobs)").fetchall()]
         if "notes" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN notes TEXT DEFAULT ''")
@@ -250,10 +292,40 @@ def init_db():
             con.execute("ALTER TABLE jobs ADD COLUMN utr_number TEXT DEFAULT ''")
         if "reserved_paise_offset" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN reserved_paise_offset INTEGER DEFAULT 0")
+        if "wa_phone" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN wa_phone TEXT DEFAULT ''")
+        if "wa_notified" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN wa_notified INTEGER DEFAULT 0")
+        if "items_json" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN items_json TEXT DEFAULT '[]'")
     con.close()
 
 
 init_db()
+
+
+def _row_val(row, key, default=None):
+    try:
+        return row[key] if key in row.keys() and row[key] is not None else default
+    except Exception:
+        return default
+
+
+def _upsert_local_job_from_supa(con, sj):
+    """Upserts a Supabase job row locally while preserving WhatsApp metadata if Supabase omitted it."""
+    existing = con.execute("SELECT wa_phone, wa_notified, items_json FROM jobs WHERE id=?", (sj["id"],)).fetchone()
+    wa_phone = sj.get("wa_phone") or (_row_val(existing, "wa_phone", "") if existing else "")
+    wa_notified = int(sj.get("wa_notified") if sj.get("wa_notified") is not None else (_row_val(existing, "wa_notified", 0) if existing else 0))
+    items_json = sj.get("items_json") or (_row_val(existing, "items_json", "[]") if existing else "[]")
+    con.execute("""INSERT OR REPLACE INTO jobs
+        (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset, wa_phone, wa_notified, items_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (sj["id"], sj.get("filename", "document.pdf"), sj.get("stored", f"{sj['id']}.pdf"),
+         int(sj.get("pages", 1)), int(sj.get("copies", 1)), sj.get("color", "bw"),
+         1 if sj.get("duplex") else 0, float(sj.get("amount", 2.0)), sj.get("status", "queued"),
+         sj.get("created", ""), sj.get("notes", ""), sj.get("utr_number", ""),
+         int(sj.get("reserved_paise_offset", 0)), wa_phone, wa_notified, items_json)
+    )
 
 
 def calculate_paise_offset(job_id):
@@ -2169,7 +2241,7 @@ def index():
           </div>
           <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
             <button type="button" onclick="openWaQrModal()" style="background: rgba(255,255,255,0.06); color: #E4E4E7; border: 1px solid rgba(255,255,255,0.14); padding: 8px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;">QR</button>
-            <a href="https://wa.me/{{ wa_bot_number }}?text=Print" target="_blank" rel="noopener" style="display: inline-flex; align-items: center; gap: 6px; background: #25D366; color: #052e16; text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 700;">Forward on WhatsApp →</a>
+            <a href="https://wa.me/{{ wa_bot_number }}?text=Hello" target="_blank" rel="noopener" style="display: inline-flex; align-items: center; gap: 6px; background: #25D366; color: #052e16; text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 700;">Forward on WhatsApp →</a>
           </div>
         </div>
         {% endif %}
@@ -2260,7 +2332,8 @@ def index():
             <h3 style="color: #FFFFFF; font-size: 1.15rem; font-weight: 700; margin: 0 0 6px;">Scan &amp; Forward PDF</h3>
             <p style="color: var(--text-muted); font-size: 12.5px; margin: 0 0 18px;">Open WhatsApp camera or scanner, then forward your PDF or photo to print.</p>
             <div id="wa-qr-box" style="background: #FFFFFF; padding: 14px; border-radius: 12px; display: inline-block; margin-bottom: 16px;"></div>
-            <div>
+            <div style="display: flex; justify-content: center; gap: 10px;">
+              <a href="/whatsapp-qr" target="_blank" style="background: rgba(37,211,102,0.15); color: #25D366; border: 1px solid rgba(37,211,102,0.35); text-decoration: none; padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;">Print Counter Poster</a>
               <button type="button" onclick="document.getElementById('wa-qr-modal').style.display='none'" style="background: rgba(255,255,255,0.08); color: #FFFFFF; border: none; padding: 9px 18px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;">Close</button>
             </div>
           </div>
@@ -2656,7 +2729,7 @@ def index():
           const box = document.getElementById('wa-qr-box');
           box.innerHTML = '';
           new QRCode(box, {
-            text: "https://wa.me/{{ wa_bot_number }}?text=Print",
+            text: "https://wa.me/{{ wa_bot_number }}?text=Hello",
             width: 196,
             height: 196,
             colorDark: "#111113",
@@ -2669,7 +2742,162 @@ def index():
     """, cur=CURRENCY, p=PRICE_PER_PAGE, error=request.args.get("error"), wa_bot_number=WHATSAPP_BOT_NUMBER)
 
 
-def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, color="bw", duplex=0, notes=""):
+def _job_items_dir(job_id):
+    d = os.path.join(ITEMS_DIR, job_id)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _job_item_path(job_id, item_id):
+    return os.path.join(_job_items_dir(job_id), f"{item_id}.pdf")
+
+
+def _load_job_items(job_row):
+    raw = _row_val(job_row, "items_json", "[]")
+    try:
+        items = json.loads(raw) if raw else []
+        if isinstance(items, list) and len(items) > 0:
+            return items
+    except Exception:
+        pass
+    return [{
+        "id": "__legacy__",
+        "filename": job_row["filename"],
+        "pages": int(job_row["pages"]),
+        "source": "whatsapp" if _row_val(job_row, "wa_phone", "") else "web"
+    }]
+
+
+def _summarize_items(items, wa_phone=""):
+    names = [it.get("filename", "Document.pdf") for it in items]
+    total_pages = sum(int(it.get("pages", 1)) for it in items)
+    if len(names) == 0:
+        display_name = "Document.pdf"
+        notes = ""
+    elif len(names) == 1:
+        display_name = names[0]
+        notes = "Via WhatsApp" if wa_phone else ""
+    elif len(names) == 2:
+        display_name = f"{names[0]} + {names[1]}"
+        notes = ("Via WhatsApp · " if wa_phone else "") + ", ".join(names)
+    else:
+        display_name = f"{names[0]} (+{len(names)-1} documents)"
+        notes = ("Via WhatsApp · " if wa_phone else "") + ", ".join(names)
+    return display_name, total_pages, notes
+
+
+def _ensure_item_pdf_local(job_id, item_id):
+    if item_id == "__legacy__":
+        legacy_path = os.path.join(UPLOADS, f"{job_id}.pdf")
+        if not os.path.exists(legacy_path):
+            supabase_download_pdf(job_id, legacy_path)
+        return legacy_path if os.path.exists(legacy_path) else None
+    item_path = _job_item_path(job_id, item_id)
+    if not os.path.exists(item_path):
+        supabase_download_object(f"items/{job_id}/{item_id}.pdf", item_path)
+    return item_path if os.path.exists(item_path) else None
+
+
+def _rebuild_job_from_items(job_id, items):
+    """Merges ordered itemized PDFs into uploads/{job_id}.pdf and syncs pricing & cloud."""
+    con = get_db()
+    row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not row:
+        raise ValueError("Job not found")
+
+    merged_path = os.path.join(UPLOADS, row["stored"])
+    writer = PdfWriter()
+    valid_items = []
+    for it in items:
+        p = _ensure_item_pdf_local(job_id, it["id"])
+        if p and os.path.exists(p):
+            writer.append(p)
+            valid_items.append(it)
+
+    if not valid_items:
+        raise ValueError("At least 1 valid document is required.")
+
+    tmp_path = merged_path + ".tmp"
+    with open(tmp_path, "wb") as f:
+        writer.write(f)
+    total_pages = len(PdfReader(tmp_path).pages)
+    if total_pages < 1 or total_pages > MAX_PAGES:
+        os.remove(tmp_path)
+        raise ValueError(f"Combined document must have 1 to {MAX_PAGES} pages (total would be {total_pages} pages).")
+    os.replace(tmp_path, merged_path)
+
+    wa_phone = _row_val(row, "wa_phone", "")
+    display_name, _, notes = _summarize_items(valid_items, wa_phone=wa_phone)
+    offset = int(_row_val(row, "reserved_paise_offset", calculate_paise_offset(job_id)))
+    copies = int(row["copies"])
+    color = row["color"]
+    new_amount = price(total_pages, copies, color, offset)
+    items_json_str = json.dumps(valid_items)
+
+    with con:
+        con.execute(
+            "UPDATE jobs SET filename=?, pages=?, amount=?, notes=?, items_json=? WHERE id=?",
+            (display_name, total_pages, new_amount, notes, items_json_str, job_id)
+        )
+
+    supabase_patch_job(job_id, {
+        "filename": display_name,
+        "pages": total_pages,
+        "amount": new_amount,
+        "notes": notes,
+        "items_json": items_json_str
+    })
+    supabase_upload_pdf(job_id, merged_path)
+    return total_pages, new_amount, display_name, valid_items
+
+
+def _save_item_pdf_bytes(job_id, filename, pdf_bytes, source="web"):
+    """Saves an individual PDF item locally & to Supabase Storage, returning item metadata."""
+    item_id = uuid.uuid4().hex[:8]
+    item_path = _job_item_path(job_id, item_id)
+    with open(item_path, "wb") as f:
+        f.write(pdf_bytes)
+    try:
+        pages = len(PdfReader(item_path).pages)
+        if pages < 1:
+            raise ValueError("Empty PDF")
+    except Exception:
+        if os.path.exists(item_path):
+            os.remove(item_path)
+        raise
+    supabase_upload_object(f"items/{job_id}/{item_id}.pdf", item_path)
+    return {"id": item_id, "filename": filename, "pages": pages, "source": source}
+
+
+def _cleanup_job_files(job_id, stored=None, items_json_str="[]"):
+    """Deletes merged PDF, itemized PDFs, and Supabase Storage copies for Zero-Retention privacy."""
+    stored_name = stored or f"{job_id}.pdf"
+    merged_path = os.path.join(UPLOADS, stored_name)
+    if os.path.exists(merged_path):
+        try:
+            os.remove(merged_path)
+        except Exception as e:
+            print(f"[PRIVACY PURGE ERROR] Local file delete {job_id}: {e}")
+
+    items_dir = os.path.join(ITEMS_DIR, job_id)
+    if os.path.exists(items_dir):
+        try:
+            shutil.rmtree(items_dir, ignore_errors=True)
+        except Exception as e:
+            print(f"[PRIVACY PURGE ERROR] Items dir delete {job_id}: {e}")
+
+    prefixes = [f"{job_id}.pdf"]
+    try:
+        parsed = json.loads(items_json_str or "[]")
+        for it in parsed:
+            if it.get("id") and it["id"] != "__legacy__":
+                prefixes.append(f"items/{job_id}/{it['id']}.pdf")
+    except Exception:
+        pass
+    supabase_delete_objects(prefixes)
+
+
+def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, color="bw", duplex=0, notes="", wa_phone="", items=None):
     """Persists a finalized PDF job to SQLite, Supabase DB, and Supabase Storage."""
     if color not in PRICE_PER_PAGE:
         color = "bw"
@@ -2679,16 +2907,17 @@ def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, colo
     offset = calculate_paise_offset(job_id)
     calculated_amount = price(pages, copies, color, offset)
     created_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    items_json_str = json.dumps(items if items is not None else [])
 
     con = get_db()
     with con:
         con.execute(
-            """INSERT INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset, wa_phone, wa_notified, items_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 job_id, display_name, stored, pages, copies, color,
                 duplex, calculated_amount, "pending_payment",
-                created_iso, notes, "", offset
+                created_iso, notes, "", offset, wa_phone or "", 0, items_json_str
             )
         )
 
@@ -2697,7 +2926,8 @@ def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, colo
         "id": job_id, "filename": display_name, "stored": stored,
         "pages": pages, "copies": copies, "color": color, "duplex": duplex,
         "amount": calculated_amount, "reserved_paise_offset": offset,
-        "status": "pending_payment", "created": created_iso, "notes": notes
+        "status": "pending_payment", "created": created_iso, "notes": notes,
+        "wa_phone": wa_phone or "", "wa_notified": 0, "items_json": items_json_str
     })
 
     # Upload merged PDF to Supabase Cloud Storage for persistent cloud backup
@@ -2722,52 +2952,37 @@ def upload():
     job_id = uuid.uuid4().hex[:10]
     stored = f"{job_id}.pdf"
     path = os.path.join(UPLOADS, stored)
+    items = []
 
     try:
-        if len(valid_files) == 1 and is_pdf_upload(valid_files[0]):
-            valid_files[0].save(path)
-            display_name = os.path.basename(valid_files[0].filename)
-            notes = ""
-        else:
-            writer = PdfWriter()
-            file_names = []
-            for f in valid_files:
-                orig_name = os.path.basename(f.filename)
-                file_names.append(orig_name)
-                if is_pdf_upload(f):
-                    f.stream.seek(0)
-                    writer.append(f.stream)
-                else:
-                    writer.append(image_to_pdf(f))
-            writer.write(path)
-            if len(file_names) == 1:
-                display_name = file_names[0]
-                notes = ""
-            elif len(file_names) == 2:
-                display_name = f"{file_names[0]} + {file_names[1]}"
-                notes = ", ".join(file_names)
+        writer = PdfWriter()
+        for f in valid_files:
+            orig_name = os.path.basename(f.filename)
+            if is_pdf_upload(f):
+                f.stream.seek(0)
+                pdf_bytes = f.stream.read()
             else:
-                display_name = f"{file_names[0]} (+{len(file_names)-1} documents)"
-                notes = ", ".join(file_names)
+                pdf_bytes = image_to_pdf(f).read()
+            item_meta = _save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source="web")
+            items.append(item_meta)
+            writer.append(_job_item_path(job_id, item_meta["id"]))
+        writer.write(path)
+        display_name, pages, notes = _summarize_items(items)
     except (OSError, UnidentifiedImageError, ValueError, TypeError):
-        if os.path.exists(path):
-            os.remove(path)
+        _cleanup_job_files(job_id, stored, json.dumps(items))
         return upload_err("Could not read an uploaded file. Please ensure every PDF or image is valid.")
     except Exception:
-        if os.path.exists(path):
-            os.remove(path)
+        _cleanup_job_files(job_id, stored, json.dumps(items))
         return upload_err("Could not read or merge the uploaded files. Please ensure every PDF or image is valid.")
 
     try:
         pages = len(PdfReader(path).pages)
     except Exception:
-        if os.path.exists(path):
-            os.remove(path)
+        _cleanup_job_files(job_id, stored, json.dumps(items))
         return upload_err("That file could not be read as a PDF.")
 
     if pages < 1 or pages > MAX_PAGES:
-        if os.path.exists(path):
-            os.remove(path)
+        _cleanup_job_files(job_id, stored, json.dumps(items))
         return upload_err(f"Combined document must have 1 to {MAX_PAGES} pages (uploaded total is {pages} pages).")
 
     color = request.form.get("color", "bw")
@@ -2781,7 +2996,7 @@ def upload():
 
     finalize_print_job(
         job_id, display_name, stored, path, pages,
-        copies=copies, color=color, duplex=duplex, notes=notes
+        copies=copies, color=color, duplex=duplex, notes=notes, items=items
     )
 
     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -2796,18 +3011,8 @@ def get_job(job_id):
     if not row and SUPABASE_URL:
         supa_jobs = supabase_request(f"jobs?id=eq.{job_id}&select=*")
         if supa_jobs and len(supa_jobs) > 0:
-            sj = supa_jobs[0]
             with con:
-                con.execute(
-                    """INSERT OR IGNORE INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        sj["id"], sj.get("filename", ""), sj.get("stored", ""),
-                        int(sj.get("pages", 1)), int(sj.get("copies", 1)), sj.get("color", "bw"),
-                        int(sj.get("duplex", 0)), float(sj.get("amount", 0.0)), sj.get("status", "pending_payment"),
-                        sj.get("created", ""), sj.get("notes", ""), sj.get("utr_number", ""), int(sj.get("reserved_paise_offset", 0))
-                    )
-                )
+                _upsert_local_job_from_supa(con, supa_jobs[0])
             row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
 
     if not row:
@@ -2826,6 +3031,42 @@ def get_public_base_url():
     return f"https://{host}"
 
 
+def _build_cf_session_data(job_id, amount):
+    """Creates/refreshes a Cashfree session payload for frontend JS updates."""
+    if not cashfree_helper.is_cashfree_configured():
+        return {}
+    base_url = get_public_base_url()
+    notify_url = f"{base_url}/api/cashfree/webhook"
+    return_url = f"{base_url}/job/{job_id}?cf_order_id={{order_id}}"
+    sess = cashfree_helper.get_or_create_cashfree_session(job_id, amount, notify_url=notify_url, return_url=return_url)
+    if not sess:
+        return {}
+    return {
+        "cf_session_id": sess.get("session_id"),
+        "cf_env": sess.get("env", "production"),
+        "cf_qr": sess.get("qr_data"),
+        "cf_simulator": sess.get("links", {}).get("web") or sess.get("links", {}).get("default"),
+        "cf_intent": sess.get("links", {}).get("default")
+    }
+
+
+def _mark_job_paid(con, job_id, utr, amount, raw_message, sender_info):
+    """Transitions a job from pending_payment -> queued across SQLite & Supabase and notifies WhatsApp."""
+    with con:
+        con.execute("UPDATE jobs SET status='queued', utr_number=? WHERE id=?", (utr, job_id))
+    if SUPABASE_URL:
+        supabase_patch_job(job_id, {"status": "queued", "utr_number": utr})
+        supabase_request("incoming_payments", method="POST", data={
+            "amount": float(amount),
+            "utr_number": utr,
+            "raw_message": raw_message,
+            "sender_info": sender_info,
+            "is_consumed": True,
+            "matched_job_id": job_id
+        })
+    notify_whatsapp_payment_success(job_id, get_public_base_url())
+
+
 @app.get("/job/<job_id>")
 def job(job_id):
     j = get_job(job_id)
@@ -2840,18 +3081,7 @@ def job(job_id):
             if payments and isinstance(payments, list) and len(payments) > 0:
                 utr = str(payments[0].get("bank_reference") or payments[0].get("cf_payment_id") or "Cashfree-Auto")
             con = get_db()
-            with con:
-                con.execute("UPDATE jobs SET status='queued', utr_number=? WHERE id=?", (utr, job_id))
-            if SUPABASE_URL:
-                supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data={"status": "queued", "utr_number": utr})
-                supabase_request("incoming_payments", method="POST", data={
-                    "amount": float(j["amount"]),
-                    "utr_number": utr,
-                    "raw_message": f"Cashfree Return URL Verification for {job_id}",
-                    "sender_info": "Cashfree Return URL",
-                    "is_consumed": True,
-                    "matched_job_id": job_id
-                })
+            _mark_job_paid(con, job_id, utr, j["amount"], f"Cashfree Return URL Verification for {job_id}", "Cashfree Return URL")
             return redirect(url_for("queue", just=job_id))
 
     cf_session = None
@@ -2861,25 +3091,81 @@ def job(job_id):
         return_url = f"{base_url}/job/{job_id}?cf_order_id={{order_id}}"
         cf_session = cashfree_helper.get_or_create_cashfree_session(job_id, j["amount"], notify_url=notify_url, return_url=return_url)
 
+    job_items = _load_job_items(j)
+    wa_phone = _row_val(j, "wa_phone", "")
+
     return render_page("""
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;">
         <div>
           <h1 class="page-title" style="font-size: 1.9rem;">Job Specifications</h1>
-          <p class="page-sub" style="margin-bottom: 18px;">{{ j['filename'] }} ({{ j['pages'] }} pages)</p>
+          <p class="page-sub" id="job-header-sub" style="margin-bottom: 8px;">{{ j['filename'] }} ({{ j['pages'] }} pages)</p>
+          {% if wa_phone %}
+          <div style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #25D366; background: rgba(37,211,102,0.1); border: 1px solid rgba(37,211,102,0.28); padding: 4px 10px; border-radius: 999px; margin-bottom: 12px;">
+            💬 Linked to WhatsApp · Forward more files in chat or edit below
+          </div>
+          {% endif %}
         </div>
         <span class="tag {{ j['status'] }}" id="job-status-tag">{{ j['status'] }}</span>
       </div>
 
       <!-- Print Preview Actions -->
-      <div style="display: flex; gap: 10px; margin: 10px 0 24px;">
-        <button type="button" class="btn-preview-prominent" style="flex: 1; justify-content: center; padding: 12px 20px;" onclick="openPdfViewer('/job/{{ j['id'] }}/preview', '{{ j['filename'] }}')">
+      <div style="display: flex; gap: 10px; margin: 10px 0 20px;">
+        <button type="button" class="btn-preview-prominent" style="flex: 1; justify-content: center; padding: 12px 20px;" onclick="openPdfViewer('/job/{{ j['id'] }}/preview?v=' + Date.now(), document.getElementById('job-header-sub').textContent)">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
-          Print Preview
+          Combined Print Preview
         </button>
         <a href="/job/{{ j['id'] }}/preview" target="_blank" rel="noopener noreferrer" class="btn-secondary" style="justify-content: center; padding: 12px 18px;">
-          Open in Tab ↗
+          Open PDF ↗
         </a>
+      </div>
+
+      <!-- Uploaded Documents Cart / Editor -->
+      <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px 16px; margin-bottom: 22px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px;">
+          <div>
+            <div style="font-size: 14px; font-weight: 700; color: #FFFFFF;">Uploaded Documents (<span id="items-count-badge">{{ job_items|length }}</span>)</div>
+            <div style="font-size: 12px; color: var(--text-muted);" id="items-pages-summary">{{ j['pages'] }} total page{% if j['pages'] != 1 %}s{% endif %}</div>
+          </div>
+          {% if j['status']=='pending_payment' %}
+          <div>
+            <input type="file" id="job-add-file-input" accept="application/pdf,image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/heic,image/heif,.pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.heic,.heif" multiple style="display: none;" onchange="uploadExtraJobFiles(this)">
+            <button type="button" id="btn-job-add-files" onclick="document.getElementById('job-add-file-input').click()" style="background: rgba(141, 235, 181, 0.14); color: #8DEBB5; border: 1px solid rgba(141, 235, 181, 0.3); padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 700; cursor: pointer;">
+              + Add More Files
+            </button>
+          </div>
+          {% endif %}
+        </div>
+        <div id="job-items-list" style="display: flex; flex-direction: column; gap: 8px;">
+          {% for it in job_items %}
+          <div class="job-doc-row" style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; background: rgba(17,17,19,0.75); border: 1px solid rgba(255,255,255,0.07); border-radius: 9px;">
+            <div style="min-width: 0; flex: 1;">
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <span style="font-size: 13px; font-weight: 600; color: #FFFFFF; word-break: break-word;">{{ it['filename'] }}</span>
+                {% if it.get('source') == 'whatsapp' %}
+                <span style="font-size: 10.5px; font-weight: 700; color: #25D366; background: rgba(37,211,102,0.12); padding: 2px 6px; border-radius: 999px;">WhatsApp</span>
+                {% endif %}
+              </div>
+              <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;">{{ it['pages'] }} page{% if it['pages'] != 1 %}s{% endif %}</div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+              <button type="button" onclick="openPdfViewer('/job/{{ j['id'] }}/items/{{ it['id'] }}/preview', '{{ it['filename']|e }}')" style="background: rgba(255,255,255,0.07); color: #E4E4E7; border: none; padding: 6px 9px; border-radius: 6px; font-size: 11.5px; font-weight: 600; cursor: pointer;">Preview</button>
+              {% if j['status']=='pending_payment' and it['id'] != '__legacy__' %}
+                {% if not loop.first %}
+                <button type="button" onclick="moveJobItem('{{ it['id'] }}', 'up')" title="Move Up" style="background: rgba(255,255,255,0.07); color: #E4E4E7; border: none; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;">↑</button>
+                {% endif %}
+                {% if not loop.last %}
+                <button type="button" onclick="moveJobItem('{{ it['id'] }}', 'down')" title="Move Down" style="background: rgba(255,255,255,0.07); color: #E4E4E7; border: none; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;">↓</button>
+                {% endif %}
+                {% if job_items|length > 1 %}
+                <button type="button" onclick="deleteJobItem('{{ it['id'] }}')" title="Remove Document" style="background: rgba(239,68,68,0.15); color: #F87171; border: none; padding: 6px 9px; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer;">✕</button>
+                {% endif %}
+              {% endif %}
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+        <div id="job-editor-msg" style="display: none; margin-top: 10px; font-size: 12.5px; color: #8DEBB5;"></div>
       </div>
 
       {% if j['status']=='pending_payment' %}
@@ -2907,7 +3193,7 @@ def job(job_id):
         {% if j['notes'] %}
         <tr><th>Included Documents</th><td>{{ j['notes'] }}</td></tr>
         {% endif %}
-        <tr><th>Document Pages</th><td>{{ j['pages'] }} pages</td></tr>
+        <tr><th>Document Pages</th><td id="display-pages">{{ j['pages'] }} pages</td></tr>
         <tr><th>Unit Rate</th><td id="display-rate">{{ cur }}{{ rate }} / page</td></tr>
         <tr class="total-row"><th>Total Payable</th><td id="display-total">{{ cur }}{{ '%.2f'|format(j['amount']) }}</td></tr>
       </table>
@@ -3179,6 +3465,149 @@ def job(job_id):
             console.error("Update error:", err);
           }
         }
+
+        // Document Cart Editor Helpers (Add / Remove / Reorder + Live WhatsApp Sync)
+        const hasWaLink = {{ 'true' if wa_phone else 'false' }};
+        let lastItemsSignature = {{ job_items|tojson }}.map(i => i.id + ':' + i.pages).join('|');
+
+        function escapeItemHtml(str) {
+          const d = document.createElement('div');
+          d.textContent = str;
+          return d.innerHTML;
+        }
+
+        function showEditorNotice(msg, isError) {
+          const el = document.getElementById('job-editor-msg');
+          if (!el) return;
+          el.style.display = 'block';
+          el.style.color = isError ? '#F87171' : '#8DEBB5';
+          el.textContent = msg;
+          setTimeout(() => { el.style.display = 'none'; }, 3500);
+        }
+
+        function applyJobSnapshot(data) {
+          if (!data || !data.ok) return;
+          currentAmount = Number(data.amount).toFixed(2);
+          if (data.cf_session_id) cashfreeSessionId = data.cf_session_id;
+          if (data.cf_env) cfEnv = data.cf_env;
+
+          const sub = document.getElementById('job-header-sub');
+          if (sub) sub.textContent = `${data.filename} (${data.pages} pages)`;
+          const cnt = document.getElementById('items-count-badge');
+          if (cnt) cnt.textContent = data.items.length;
+          const pSum = document.getElementById('items-pages-summary');
+          if (pSum) pSum.textContent = `${data.pages} total page${data.pages === 1 ? '' : 's'}`;
+          const dPages = document.getElementById('display-pages');
+          if (dPages) dPages.textContent = `${data.pages} pages`;
+
+          document.getElementById('display-rate').textContent = currencySymbol + Number(data.rate).toFixed(1) + ' / page';
+          document.getElementById('display-total').textContent = currencySymbol + currentAmount;
+          const heroAmt = document.getElementById('hero-amount');
+          if (heroAmt) heroAmt.textContent = currencySymbol + currentAmount;
+          const btnAmt = document.getElementById('btn-amount-text');
+          if (btnAmt) btnAmt.textContent = currentAmount;
+          renderFallbackQr(currentAmount);
+
+          const list = document.getElementById('job-items-list');
+          if (list && Array.isArray(data.items)) {
+            list.innerHTML = data.items.map((it, idx) => {
+              const waBadge = it.source === 'whatsapp'
+                ? `<span style="font-size: 10.5px; font-weight: 700; color: #25D366; background: rgba(37,211,102,0.12); padding: 2px 6px; border-radius: 999px;">WhatsApp</span>`
+                : '';
+              const canEditItem = it.id !== '__legacy__';
+              const upBtn = (canEditItem && idx > 0)
+                ? `<button type="button" onclick="moveJobItem('${it.id}', 'up')" title="Move Up" style="background: rgba(255,255,255,0.07); color: #E4E4E7; border: none; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;">↑</button>`
+                : '';
+              const downBtn = (canEditItem && idx < data.items.length - 1)
+                ? `<button type="button" onclick="moveJobItem('${it.id}', 'down')" title="Move Down" style="background: rgba(255,255,255,0.07); color: #E4E4E7; border: none; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;">↓</button>`
+                : '';
+              const delBtn = (canEditItem && data.items.length > 1)
+                ? `<button type="button" onclick="deleteJobItem('${it.id}')" title="Remove Document" style="background: rgba(239,68,68,0.15); color: #F87171; border: none; padding: 6px 9px; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer;">✕</button>`
+                : '';
+              return `
+                <div class="job-doc-row" style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; background: rgba(17,17,19,0.75); border: 1px solid rgba(255,255,255,0.07); border-radius: 9px;">
+                  <div style="min-width: 0; flex: 1;">
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                      <span style="font-size: 13px; font-weight: 600; color: #FFFFFF; word-break: break-word;">${escapeItemHtml(it.filename)}</span>
+                      ${waBadge}
+                    </div>
+                    <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;">${it.pages} page${it.pages === 1 ? '' : 's'}</div>
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+                    <button type="button" onclick="openPdfViewer('/job/${jobId}/items/${it.id}/preview', '${escapeItemHtml(it.filename).replace(/'/g, "\\'")}')" style="background: rgba(255,255,255,0.07); color: #E4E4E7; border: none; padding: 6px 9px; border-radius: 6px; font-size: 11.5px; font-weight: 600; cursor: pointer;">Preview</button>
+                    ${upBtn}${downBtn}${delBtn}
+                  </div>
+                </div>`;
+            }).join('');
+          }
+          lastItemsSignature = data.items.map(i => i.id + ':' + i.pages).join('|');
+        }
+
+        async function uploadExtraJobFiles(input) {
+          if (!input.files || input.files.length === 0) return;
+          const btn = document.getElementById('btn-job-add-files');
+          if (btn) { btn.disabled = true; btn.textContent = 'Adding...'; }
+          const fd = new FormData();
+          for (const f of input.files) fd.append('files', f);
+          input.value = '';
+          try {
+            const res = await fetch(`/api/job/${jobId}/add-files`, { method: 'POST', body: fd });
+            const data = await res.json();
+            if (!data.ok) {
+              showEditorNotice(data.error || 'Could not add files.', true);
+            } else {
+              applyJobSnapshot(data);
+              showEditorNotice('Document(s) added and merged!', false);
+            }
+          } catch (e) {
+            showEditorNotice('Network error adding files.', true);
+          } finally {
+            if (btn) { btn.disabled = false; btn.textContent = '+ Add More Files'; }
+          }
+        }
+
+        async function deleteJobItem(itemId) {
+          try {
+            const res = await fetch(`/api/job/${jobId}/items/${itemId}/delete`, { method: 'POST' });
+            const data = await res.json();
+            if (!data.ok) {
+              showEditorNotice(data.error || 'Could not remove document.', true);
+            } else {
+              applyJobSnapshot(data);
+              showEditorNotice('Document removed and total updated.', false);
+            }
+          } catch (e) {
+            showEditorNotice('Error removing document.', true);
+          }
+        }
+
+        async function moveJobItem(itemId, direction) {
+          try {
+            const res = await fetch(`/api/job/${jobId}/items/${itemId}/move`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({direction})
+            });
+            const data = await res.json();
+            if (data.ok) applyJobSnapshot(data);
+          } catch (e) {}
+        }
+
+        if (hasWaLink) {
+          setInterval(async () => {
+            try {
+              const res = await fetch(`/api/job/${jobId}/items`);
+              const data = await res.json();
+              if (data.ok && Array.isArray(data.items)) {
+                const sig = data.items.map(i => i.id + ':' + i.pages).join('|');
+                if (sig !== lastItemsSignature) {
+                  applyJobSnapshot(data);
+                  showEditorNotice('Synced new document from WhatsApp!', false);
+                }
+              }
+            } catch (e) {}
+          }, 3000);
+        }
       </script>
       {% else %}
       <table class="data-table">
@@ -3201,7 +3630,134 @@ def job(job_id):
       {% endif %}
     </div>
     """, j=j, cur=CURRENCY, p=PRICE_PER_PAGE, rate=PRICE_PER_PAGE.get(j["color"], 2.0),
-       upi_vpa=UPI_VPA, upi_name=UPI_NAME, cf_session=cf_session)
+       upi_vpa=UPI_VPA, upi_name=UPI_NAME, cf_session=cf_session, job_items=job_items, wa_phone=wa_phone)
+
+
+def _job_snapshot_response(job_id):
+    j = get_job(job_id)
+    items = _load_job_items(j)
+    rate = PRICE_PER_PAGE.get(j["color"], 2.0)
+    cf_data = _build_cf_session_data(job_id, j["amount"]) if j["status"] == "pending_payment" else {}
+    return jsonify(
+        ok=True,
+        id=job_id,
+        status=j["status"],
+        filename=j["filename"],
+        pages=j["pages"],
+        copies=j["copies"],
+        color=j["color"],
+        duplex=bool(j["duplex"]),
+        amount=float(j["amount"]),
+        rate=rate,
+        wa_phone=_row_val(j, "wa_phone", ""),
+        items=items,
+        **cf_data
+    )
+
+
+@app.get("/api/job/<job_id>/items")
+def get_job_items_api(job_id):
+    return _job_snapshot_response(job_id)
+
+
+@app.get("/job/<job_id>/items/<item_id>/preview")
+def job_item_preview(job_id, item_id):
+    get_job(job_id)
+    p = _ensure_item_pdf_local(job_id, item_id)
+    if not p or not os.path.exists(p):
+        abort(404)
+    return send_file(p, mimetype="application/pdf")
+
+
+@app.post("/api/job/<job_id>/add-files")
+def add_job_files_api(job_id):
+    j = get_job(job_id)
+    if j["status"] != "pending_payment":
+        return jsonify(ok=False, error="Cannot modify files after payment."), 400
+
+    files = request.files.getlist("files")
+    if not files or not any(f.filename for f in files):
+        files = request.files.getlist("file")
+    valid_files = [f for f in files if f and f.filename and is_supported_upload(f)]
+    if not valid_files:
+        return jsonify(ok=False, error="Please choose at least one valid PDF or image file."), 400
+
+    items = _load_job_items(j)
+    if len(items) == 1 and items[0]["id"] == "__legacy__":
+        legacy_path = _ensure_item_pdf_local(job_id, "__legacy__")
+        if legacy_path:
+            with open(legacy_path, "rb") as lf:
+                items = [_save_item_pdf_bytes(job_id, items[0]["filename"], lf.read(), source=items[0].get("source", "web"))]
+
+    added = []
+    try:
+        for f in valid_files:
+            orig_name = os.path.basename(f.filename)
+            if is_pdf_upload(f):
+                f.stream.seek(0)
+                pdf_bytes = f.stream.read()
+            else:
+                pdf_bytes = image_to_pdf(f).read()
+            added.append(_save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source="web"))
+
+        _rebuild_job_from_items(job_id, items + added)
+        return _job_snapshot_response(job_id)
+    except Exception as e:
+        for it in added:
+            p = _job_item_path(job_id, it["id"])
+            if os.path.exists(p):
+                os.remove(p)
+        return jsonify(ok=False, error=str(e)), 400
+
+
+@app.post("/api/job/<job_id>/items/<item_id>/delete")
+def delete_job_item_api(job_id, item_id):
+    j = get_job(job_id)
+    if j["status"] != "pending_payment":
+        return jsonify(ok=False, error="Cannot remove files after payment."), 400
+
+    items = _load_job_items(j)
+    remaining = [it for it in items if it.get("id") != item_id]
+    if len(remaining) == len(items):
+        return jsonify(ok=False, error="Document item not found."), 404
+    if len(remaining) < 1:
+        return jsonify(ok=False, error="At least 1 document is required in a print job."), 400
+
+    try:
+        _rebuild_job_from_items(job_id, remaining)
+        p = _job_item_path(job_id, item_id)
+        if os.path.exists(p):
+            os.remove(p)
+        supabase_delete_objects([f"items/{job_id}/{item_id}.pdf"])
+        return _job_snapshot_response(job_id)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 400
+
+
+@app.post("/api/job/<job_id>/items/<item_id>/move")
+def move_job_item_api(job_id, item_id):
+    j = get_job(job_id)
+    if j["status"] != "pending_payment":
+        return jsonify(ok=False, error="Cannot reorder files after payment."), 400
+
+    direction = (request.get_json(silent=True) or {}).get("direction", "")
+    items = _load_job_items(j)
+    idx = next((i for i, it in enumerate(items) if it.get("id") == item_id), None)
+    if idx is None:
+        return jsonify(ok=False, error="Document item not found."), 404
+
+    if direction == "up" and idx > 0:
+        items[idx - 1], items[idx] = items[idx], items[idx - 1]
+    elif direction == "down" and idx < len(items) - 1:
+        items[idx + 1], items[idx] = items[idx], items[idx + 1]
+    else:
+        return _job_snapshot_response(job_id)
+
+    try:
+        _rebuild_job_from_items(job_id, items)
+        return _job_snapshot_response(job_id)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 400
 
 
 @app.get("/job/<job_id>/preview")
@@ -3226,7 +3782,8 @@ def pay(job_id):
             (job_id,)
         )
     if SUPABASE_URL:
-        supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data={"status": "queued"})
+        supabase_patch_job(job_id, {"status": "queued"})
+    notify_whatsapp_payment_success(job_id, get_public_base_url())
     return redirect(url_for("queue", just=job_id))
 
 
@@ -3238,18 +3795,8 @@ def payment_status(job_id):
     if not row and SUPABASE_URL:
         supa_jobs = supabase_request(f"jobs?id=eq.{job_id}&select=*")
         if supa_jobs and len(supa_jobs) > 0:
-            sj = supa_jobs[0]
             with con:
-                con.execute(
-                    """INSERT OR IGNORE INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        sj["id"], sj.get("filename", ""), sj.get("stored", ""),
-                        int(sj.get("pages", 1)), int(sj.get("copies", 1)), sj.get("color", "bw"),
-                        int(sj.get("duplex", 0)), float(sj.get("amount", 0.0)), sj.get("status", "pending_payment"),
-                        sj.get("created", ""), sj.get("notes", ""), sj.get("utr_number", ""), int(sj.get("reserved_paise_offset", 0))
-                    )
-                )
+                _upsert_local_job_from_supa(con, supa_jobs[0])
             row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
 
     if not row:
@@ -3269,6 +3816,7 @@ def payment_status(job_id):
                 utr = remote_job.get("utr_number", "")
                 with con:
                     con.execute("UPDATE jobs SET status=?, utr_number=? WHERE id=?", (status, utr, job_id))
+                notify_whatsapp_payment_success(job_id, get_public_base_url())
 
     # 2. Check Cashfree PG Order Status if still pending
     if status == "pending_payment" and cashfree_helper.is_cashfree_configured():
@@ -3283,18 +3831,10 @@ def payment_status(job_id):
             else:
                 utr = "Cashfree-Auto"
             status = "queued"
-            with con:
-                con.execute("UPDATE jobs SET status='queued', utr_number=? WHERE id=?", (utr, job_id))
-            if SUPABASE_URL:
-                supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data={"status": "queued", "utr_number": utr})
-                supabase_request("incoming_payments", method="POST", data={
-                    "amount": float(row["amount"]),
-                    "utr_number": utr,
-                    "raw_message": f"Cashfree Polling Payment for {job_id}",
-                    "sender_info": "Cashfree PG Poller",
-                    "is_consumed": True,
-                    "matched_job_id": job_id
-                })
+            _mark_job_paid(con, job_id, utr, row["amount"], f"Cashfree Polling Payment for {job_id}", "Cashfree PG Poller")
+
+    if status in ("queued", "printing", "done") and _row_val(row, "wa_phone", "") and not int(_row_val(row, "wa_notified", 0)):
+        notify_whatsapp_payment_success(job_id, get_public_base_url())
 
     return jsonify({
         "id": job_id,
@@ -3353,19 +3893,11 @@ def cashfree_webhook():
         con = get_db()
         row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row and row["status"] == "pending_payment":
-            with con:
-                con.execute("UPDATE jobs SET status='queued', utr_number=? WHERE id=?", (utr, job_id))
-
-            if SUPABASE_URL:
-                supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data={"status": "queued", "utr_number": utr})
-                supabase_request("incoming_payments", method="POST", data={
-                    "amount": amount,
-                    "utr_number": utr,
-                    "raw_message": f"Cashfree Webhook {payment.get('cf_payment_id', '')} for {job_id}",
-                    "sender_info": "Cashfree Webhook",
-                    "is_consumed": True,
-                    "matched_job_id": job_id
-                })
+            _mark_job_paid(
+                con, job_id, utr, amount,
+                f"Cashfree Webhook {payment.get('cf_payment_id', '')} for {job_id}",
+                "Cashfree Webhook"
+            )
 
         print(f"[CASHFREE WEBHOOK] Job {job_id} successfully queued! UTR: {utr}")
         return jsonify(ok=True, message="Payment acknowledged"), 200
@@ -3385,15 +3917,15 @@ def verify_utr(job_id):
     if not row:
         return jsonify(ok=False, message="Job not found"), 404
 
-    # Update local SQLite
+    # Update local SQLite & Supabase + notify WhatsApp
     with con:
         con.execute("UPDATE jobs SET status='queued', utr_number=? WHERE id=?", (utr, job_id))
 
-    # Update Supabase
     if SUPABASE_URL:
-        supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data={"status": "queued", "utr_number": utr})
+        supabase_patch_job(job_id, {"status": "queued", "utr_number": utr})
         supabase_request(f"incoming_payments?utr_number=eq.{utr}", method="PATCH", data={"is_consumed": True, "matched_job_id": job_id})
 
+    notify_whatsapp_payment_success(job_id, get_public_base_url())
     return jsonify(ok=True, message="Payment verified!")
 
 
@@ -3428,21 +3960,7 @@ def update_options(job_id):
 
     rate = PRICE_PER_PAGE.get(color, 2.0)
 
-    # If Cashfree is configured, also fetch new Cashfree session data for the updated amount
-    cf_data = {}
-    if cashfree_helper.is_cashfree_configured():
-        base_url = get_public_base_url()
-        notify_url = f"{base_url}/api/cashfree/webhook"
-        return_url = f"{base_url}/job/{job_id}?cf_order_id={{order_id}}"
-        sess = cashfree_helper.get_or_create_cashfree_session(job_id, new_amount, notify_url=notify_url, return_url=return_url)
-        if sess:
-            cf_data = {
-                "cf_session_id": sess.get("session_id"),
-                "cf_env": sess.get("env", "production"),
-                "cf_qr": sess.get("qr_data"),
-                "cf_simulator": sess.get("links", {}).get("web") or sess.get("links", {}).get("default"),
-                "cf_intent": sess.get("links", {}).get("default")
-            }
+    cf_data = _build_cf_session_data(job_id, new_amount)
 
     return jsonify(ok=True, amount=new_amount, rate=rate, **cf_data)
 
@@ -3456,14 +3974,7 @@ def queue():
             if supa_jobs:
                 with con:
                     for sj in supa_jobs:
-                        con.execute("""INSERT OR REPLACE INTO jobs 
-                            (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (sj["id"], sj.get("filename", "document.pdf"), sj.get("stored", f"{sj['id']}.pdf"),
-                             int(sj.get("pages", 1)), int(sj.get("copies", 1)), sj.get("color", "bw"),
-                             1 if sj.get("duplex") else 0, float(sj.get("amount", 2.0)), sj.get("status", "queued"),
-                             sj.get("created", ""), sj.get("notes", ""), sj.get("utr_number", ""), int(sj.get("reserved_paise_offset", 0)))
-                        )
+                        _upsert_local_job_from_supa(con, sj)
         except Exception as e:
             print(f"[QUEUE SUPABASE SYNC ERROR] {e}")
 
@@ -3537,6 +4048,12 @@ def queue():
                   You are <strong>#{{ your_pos }} in line</strong> ({{ your_pos - 1 }} document{% if your_pos > 2 %}s{% endif %} ahead of yours). Your queue number will descend automatically.
                 {% endif %}
               </div>
+              {% if your_wa_phone and wa_bot_number %}
+              <div style="margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <span style="font-size: 12.5px; color: #25D366; font-weight: 700;" id="wa-redirect-note">✅ Queue #{{ your_pos }} sent to your WhatsApp!</span>
+                <a href="https://wa.me/{{ wa_bot_number }}" style="display: inline-flex; align-items: center; gap: 6px; background: #25D366; color: #052e16; text-decoration: none; padding: 7px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 700;">Return to WhatsApp →</a>
+              </div>
+              {% endif %}
             </div>
           </div>
         {% elif your_job['status'] == 'done' %}
@@ -3608,6 +4125,20 @@ def queue():
     </section>
 
     <script>
+      {% if your_job and your_wa_phone and wa_bot_number %}
+      (function() {
+        const key = 'wa_redirected_{{ your_job["id"] }}';
+        if (!sessionStorage.getItem(key)) {
+          sessionStorage.setItem(key, '1');
+          const note = document.getElementById('wa-redirect-note');
+          if (note) note.textContent = '✅ Queue #{{ your_pos or "" }} sent to WhatsApp! Returning to WhatsApp in 3s...';
+          setTimeout(() => {
+            window.location.href = 'https://wa.me/{{ wa_bot_number }}';
+          }, 2600);
+        }
+      })();
+      {% endif %}
+
       // Live Auto-Refresh: Polls every 3.5 seconds to descend queue numbers live as printing happens
       setInterval(async () => {
         try {
@@ -3623,7 +4154,8 @@ def queue():
         } catch (e) {}
       }, 3500);
     </script>
-    """, all_rows=all_rows, active_rows=active_rows, queue_map=queue_map, just=just, your_job=your_job, your_pos=your_pos)
+    """, all_rows=all_rows, active_rows=active_rows, queue_map=queue_map, just=just, your_job=your_job, your_pos=your_pos,
+       your_wa_phone=(_row_val(your_job, "wa_phone", "") if your_job else ""), wa_bot_number=WHATSAPP_BOT_NUMBER)
 
 
 # ---------- Informational & Compliance Pages ----------
@@ -4074,14 +4606,7 @@ def sync_supabase_queue(con, force=False):
             active_ids = {sj["id"] for sj in supa_jobs}
             with con:
                 for sj in supa_jobs:
-                    con.execute("""INSERT OR REPLACE INTO jobs 
-                        (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (sj["id"], sj.get("filename", "document.pdf"), sj.get("stored", f"{sj['id']}.pdf"),
-                         int(sj.get("pages", 1)), int(sj.get("copies", 1)), sj.get("color", "bw"),
-                         1 if sj.get("duplex") else 0, float(sj.get("amount", 2.0)), sj.get("status", "queued"),
-                         sj.get("created", ""), sj.get("notes", ""), sj.get("utr_number", ""), int(sj.get("reserved_paise_offset", 0)))
-                    )
+                    _upsert_local_job_from_supa(con, sj)
                 # Clear any local jobs that are no longer active in Supabase
                 local_active = con.execute("SELECT id FROM jobs WHERE status IN ('queued', 'printing')").fetchall()
                 for la in local_active:
@@ -4245,16 +4770,10 @@ def job_status(job_id):
     if SUPABASE_URL:
         supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data={"status": status})
 
-    # Privacy Auto-Purge: once printing is finished, permanently remove local file & Supabase cloud backup
+    # Privacy Auto-Purge: once printing is finished, permanently remove local files & Supabase cloud copies
     if status == "done":
-        file_path = os.path.join(UPLOADS, j["stored"])
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-                print(f"[PRIVACY PURGE] Removed local copy for job {job_id}")
-            except Exception as e:
-                print(f"[PRIVACY PURGE ERROR] Local file delete {job_id}: {e}")
-        supabase_delete_pdf(job_id)
+        _cleanup_job_files(job_id, j["stored"], _row_val(j, "items_json", "[]"))
+        print(f"[PRIVACY PURGE] Removed merged & itemized files for job {job_id}")
 
     return jsonify(ok=True)
 
@@ -5133,6 +5652,65 @@ def kiosk_station():
 # ---------- Meta WhatsApp Cloud API Print Bot ----------
 _WA_MSG_LOCK = threading.Lock()
 _WA_PROCESSED_IDS = OrderedDict()
+_WA_PHONE_LOCKS = {}
+_WA_PHONE_LOCKS_GUARD = threading.Lock()
+_WA_DEBOUNCE_TIMERS = {}
+_WA_DEBOUNCE_GUARD = threading.Lock()
+
+
+def _get_wa_phone_lock(wa_phone):
+    with _WA_PHONE_LOCKS_GUARD:
+        lock = _WA_PHONE_LOCKS.get(wa_phone)
+        if lock is None:
+            lock = threading.Lock()
+            _WA_PHONE_LOCKS[wa_phone] = lock
+        return lock
+
+
+@app.get("/whatsapp-qr")
+def whatsapp_qr_poster():
+    """Printable shop counter QR poster that links directly to WhatsApp with 'Hello'."""
+    wa_link = f"https://wa.me/{WHATSAPP_BOT_NUMBER}?text=Hello" if WHATSAPP_BOT_NUMBER else ""
+    return render_page("""
+    <div style="max-width: 560px; margin: 20px auto;">
+      <div style="background: #FFFFFF; color: #111113; border-radius: 20px; padding: 36px 28px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.4);">
+        <div style="display: inline-block; background: #DCFCE7; color: #166534; font-weight: 800; font-size: 12px; letter-spacing: 0.8px; padding: 6px 14px; border-radius: 999px; text-transform: uppercase; margin-bottom: 14px;">
+          Scan &amp; Print in 30 Seconds
+        </div>
+        <h1 style="font-size: 2rem; font-weight: 800; margin: 0 0 8px; color: #09090B;">Printer of A's · WhatsApp Print</h1>
+        <p style="color: #52525B; font-size: 14.5px; margin: 0 0 24px;">No app needed. No searching phone folders.</p>
+
+        {% if wa_link %}
+        <div id="poster-qr-box" style="display: inline-block; padding: 16px; border: 3px solid #25D366; border-radius: 16px; background: #FFFFFF; margin-bottom: 22px;"></div>
+        <div style="text-align: left; background: #F4F4F5; border-radius: 14px; padding: 18px 20px; font-size: 14px; color: #18181B; line-height: 1.7;">
+          <div><strong>1.</strong> Scan QR → opens WhatsApp with <strong>"Hello"</strong></div>
+          <div><strong>2.</strong> Forward <strong>all your PDFs / Photos</strong> to the chat</div>
+          <div><strong>3.</strong> Tap the reply link to <strong>Edit, Pick Copies &amp; Pay UPI</strong></div>
+          <div><strong>4.</strong> Get your <strong>Queue #</strong> on WhatsApp &amp; collect printout</div>
+        </div>
+        <div style="margin-top: 18px; font-size: 12px; color: #71717A;">WhatsApp Bot: +{{ wa_bot_number }}</div>
+        {% else %}
+        <p style="color: #B91C1C; font-weight: 600;">Set WHATSAPP_BOT_NUMBER in Render Environment to activate your shop QR poster.</p>
+        {% endif %}
+      </div>
+      <div style="display: flex; justify-content: center; gap: 12px; margin-top: 18px;">
+        <button type="button" onclick="window.print()" class="btn-submit" style="width: auto; padding: 11px 22px;">🖨️ Print Poster</button>
+        <a href="/" class="btn-secondary">← Back Home</a>
+      </div>
+    </div>
+    <script>
+      if (typeof QRCode !== 'undefined' && document.getElementById('poster-qr-box')) {
+        new QRCode(document.getElementById('poster-qr-box'), {
+          text: "{{ wa_link }}",
+          width: 240,
+          height: 240,
+          colorDark: "#09090B",
+          colorLight: "#FFFFFF"
+        });
+      }
+    </script>
+    """, wa_link=wa_link, wa_bot_number=WHATSAPP_BOT_NUMBER)
+
 
 _WA_MIME_TO_EXT = {
     "application/pdf": ".pdf",
@@ -5250,16 +5828,26 @@ def wa_send_text(to_phone, text, preview_url=True):
     })
 
 
-def wa_send_job_link(to_phone, filename, pages, job_url):
-    """Sends an interactive CTA URL button with automatic plain-text fallback."""
+def wa_send_job_link(to_phone, filename, pages, job_url, items=None):
+    """Sends an interactive CTA URL button summarizing the user's cart with plain-text fallback."""
     bw_est = pages * PRICE_PER_PAGE["bw"]
     color_est = pages * PRICE_PER_PAGE["color"]
+    item_lines = ""
+    if items and len(items) > 1:
+        listed = [f"• {it.get('filename', 'Doc')} ({it.get('pages', 1)}p)" for it in items[:5]]
+        if len(items) > 5:
+            listed.append(f"• ...and {len(items) - 5} more file(s)")
+        item_lines = "\n".join(listed) + "\n"
+    else:
+        item_lines = f"📄 *File:* {filename}\n"
+
+    count_label = f"{len(items)} files · " if items and len(items) > 1 else ""
     body_text = (
-        f"✅ *Ready to Print!*\n\n"
-        f"📄 *File:* {filename}\n"
-        f"📃 *Pages:* {pages} page{'s' if pages != 1 else ''}\n"
-        f"💰 *Rate:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{color_est:.0f} (Color)\n\n"
-        f"Tap below to select copies, B&W/Color & pay via UPI:"
+        f"✅ *Your Print Cart is Ready!*\n\n"
+        f"{item_lines}"
+        f"📃 *Total:* {count_label}{pages} page{'s' if pages != 1 else ''}\n"
+        f"💰 *From:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{color_est:.0f} (Color)\n\n"
+        f"Tap below to edit files, choose copies/color & pay via UPI (or keep forwarding more files here):"
     )
 
     ok, _ = _wa_post_message({
@@ -5274,7 +5862,7 @@ def wa_send_job_link(to_phone, filename, pages, job_url):
             "action": {
                 "name": "cta_url",
                 "parameters": {
-                    "display_text": "Configure & Pay",
+                    "display_text": "Edit & Pay Now",
                     "url": job_url
                 }
             }
@@ -5282,17 +5870,121 @@ def wa_send_job_link(to_phone, filename, pages, job_url):
     })
     if not ok:
         fallback_text = (
-            f"✅ *Ready to Print!*\n\n"
-            f"📄 *File:* {filename} ({pages} page{'s' if pages != 1 else ''})\n"
+            f"✅ *Your Print Cart is Ready!*\n\n"
+            f"{item_lines}"
+            f"📃 *Total:* {count_label}{pages} page{'s' if pages != 1 else ''}\n"
             f"💰 *From:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{color_est:.0f} (Color)\n\n"
-            f"👉 *Configure & Pay here:*\n{job_url}"
+            f"👉 *Edit, Customize & Pay here:*\n{job_url}"
         )
         wa_send_text(to_phone, fallback_text, preview_url=True)
 
 
+def notify_whatsapp_payment_success(job_id, base_url="https://printer-of-a-s.onrender.com"):
+    """Atomically marks wa_notified=1 and dispatches the Queue # confirmation on WhatsApp."""
+    if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
+        return False
+    con = get_db()
+    row = con.execute("SELECT wa_phone, wa_notified FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not row:
+        return False
+    wa_phone = _row_val(row, "wa_phone", "")
+    if not wa_phone or int(_row_val(row, "wa_notified", 0)) == 1:
+        return False
+
+    with con:
+        cur = con.execute("UPDATE jobs SET wa_notified=1 WHERE id=? AND wa_notified=0", (job_id,))
+        if cur.rowcount != 1:
+            return False
+    supabase_patch_job(job_id, {"wa_notified": 1})
+
+    def _send_queue_worker():
+        with app.app_context():
+            try:
+                wcon = get_db()
+                sync_supabase_queue(wcon, force=True)
+                jrow = wcon.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if not jrow:
+                    return
+                active_rows = wcon.execute(
+                    """SELECT id FROM jobs WHERE status IN ('printing', 'queued')
+                       ORDER BY CASE WHEN status='printing' THEN 0 ELSE 1 END, created ASC"""
+                ).fetchall()
+                q_pos = next((idx for idx, r in enumerate(active_rows, start=1) if r["id"] == job_id), None)
+                pos_line = (
+                    f"🖨️ *Your Queue Number: #{q_pos}* ({'Next up!' if q_pos == 1 else f'{q_pos - 1} ahead'})"
+                    if q_pos else "🖨️ *Status:* Printing / Completed"
+                )
+                utr_txt = _row_val(jrow, "utr_number", "") or "Confirmed"
+                color_txt = "Color" if jrow["color"] == "color" else "B&W"
+                msg_text = (
+                    f"✅ *Payment Successful!*\n\n"
+                    f"{pos_line}\n"
+                    f"📄 *Documents:* {jrow['filename']} ({jrow['pages']}p × {jrow['copies']} {color_txt})\n"
+                    f"💰 *Paid:* {CURRENCY}{float(jrow['amount']):.2f} (Ref: {utr_txt})\n\n"
+                    f"📍 Live Queue Status:\n{base_url}/queue?just={job_id}"
+                )
+                wa_send_text(wa_phone, msg_text, preview_url=True)
+                print(f"[WHATSAPP QUEUE ALERT] Sent Queue #{q_pos} for job {job_id} to {wa_phone}")
+            except Exception as e:
+                print(f"[WHATSAPP QUEUE ALERT ERROR] {job_id}: {e}")
+
+    threading.Thread(target=_send_queue_worker, daemon=True, name=f"WAQueue-{job_id[:6]}").start()
+    return True
+
+
+def _find_active_wa_draft_job(wa_phone):
+    """Finds the user's latest pending_payment WhatsApp cart job (local SQLite or Supabase)."""
+    con = get_db()
+    row = con.execute(
+        "SELECT * FROM jobs WHERE wa_phone=? AND status='pending_payment' ORDER BY created DESC LIMIT 1",
+        (wa_phone,)
+    ).fetchone()
+    if row:
+        return row
+    if SUPABASE_URL:
+        supa = supabase_request(
+            f"jobs?wa_phone=eq.{urllib.parse.quote(wa_phone)}&status=eq.pending_payment&select=*&order=created.desc&limit=1"
+        )
+        if supa and len(supa) > 0:
+            with con:
+                _upsert_local_job_from_supa(con, supa[0])
+            return con.execute("SELECT * FROM jobs WHERE id=?", (supa[0]["id"],)).fetchone()
+    return None
+
+
+def _schedule_wa_cart_reply(from_phone, job_id, base_url, delay_sec=2.8):
+    """Debounces rapid multi-file forwards so the user receives 1 clean summary link."""
+    key = (from_phone, job_id)
+
+    def _fire():
+        with _WA_DEBOUNCE_GUARD:
+            _WA_DEBOUNCE_TIMERS.pop(key, None)
+        with app.app_context():
+            con = get_db()
+            row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] != "pending_payment":
+                return
+            items = _load_job_items(row)
+            wa_send_job_link(from_phone, row["filename"], int(row["pages"]), f"{base_url}/job/{job_id}", items=items)
+
+    with _WA_DEBOUNCE_GUARD:
+        old = _WA_DEBOUNCE_TIMERS.get(key)
+        if old:
+            old.cancel()
+        if delay_sec <= 0:
+            pass
+        else:
+            t = threading.Timer(delay_sec, _fire)
+            t.daemon = True
+            _WA_DEBOUNCE_TIMERS[key] = t
+            t.start()
+            return
+    _fire()
+
+
 def _process_whatsapp_message(msg, contact_name, base_url):
-    """Background worker that ingests WhatsApp PDFs/images and replies with job link."""
-    from_phone = msg.get("from", "")
+    """Background worker that batches WhatsApp PDFs/images into a user's cart and sends link."""
+    from_phone = "".join(ch for ch in str(msg.get("from", "")) if ch.isdigit())
     msg_type = msg.get("type", "")
     if not from_phone:
         return
@@ -5301,21 +5993,46 @@ def _process_whatsapp_message(msg, contact_name, base_url):
         if msg_type in ("reaction", "ephemeral", "system", "unsupported"):
             return
 
-        if msg_type not in ("document", "image"):
-            if msg_type == "text":
+        if msg_type == "text":
+            body = ((msg.get("text") or {}).get("body") or "").strip().lower()
+            con = get_db()
+            if body in ("new", "reset", "clear", "fresh"):
+                with con:
+                    con.execute("UPDATE jobs SET wa_phone='' WHERE wa_phone=? AND status='pending_payment'", (from_phone,))
                 wa_send_text(
                     from_phone,
-                    f"👋 Welcome to *Printer of A's*!\n\n"
-                    f"Just *forward any PDF or photo* to this chat and I'll reply with your instant print & UPI payment link.\n\n"
-                    f"Or upload via browser: {base_url}",
+                    "🔄 *Fresh Print Cart Ready!*\n\nForward all your new PDFs or photos here, and I'll send you a link to edit, customize & pay.",
                     preview_url=False
+                )
+                return
+
+            draft = _find_active_wa_draft_job(from_phone)
+            if draft:
+                items = _load_job_items(draft)
+                wa_send_text(
+                    from_phone,
+                    f"👋 Hello! You already have *{len(items)} file(s)* ({draft['pages']} pages) in your current cart.\n\n"
+                    f"• Forward more PDFs/photos to add them\n"
+                    f"• Tap to edit & pay: {base_url}/job/{draft['id']}\n"
+                    f"• Reply *NEW* to clear and start fresh",
+                    preview_url=True
                 )
             else:
                 wa_send_text(
                     from_phone,
-                    "⚠️ Only *PDF documents* and *photos* (JPG, PNG, WEBP, HEIC) can be printed. Please forward a PDF or photo.",
+                    f"👋 *Hello! Welcome to Printer of A's*\n\n"
+                    f"Forward *one or multiple PDFs / photos* right here.\n"
+                    f"I'll bundle them together and send you a 1-tap link to *edit files, pick B&W/Color, Copies & pay via UPI*!",
                     preview_url=False
                 )
+            return
+
+        if msg_type not in ("document", "image"):
+            wa_send_text(
+                from_phone,
+                "⚠️ Only *PDF documents* and *photos* (JPG, PNG, WEBP, HEIC) can be printed. Please forward a PDF or photo.",
+                preview_url=False
+            )
             return
 
         media_obj = msg.get(msg_type, {}) or {}
@@ -5325,7 +6042,6 @@ def _process_whatsapp_message(msg, contact_name, base_url):
 
         declared_mime = (media_obj.get("mime_type") or "").split(";")[0].strip().lower()
         orig_name = os.path.basename(media_obj.get("filename") or "")
-        caption = (media_obj.get("caption") or "").strip()
 
         ext = os.path.splitext(orig_name.lower())[1] if orig_name else _WA_MIME_TO_EXT.get(declared_mime, "")
         is_pdf = (declared_mime == "application/pdf") or (ext == ".pdf")
@@ -5339,50 +6055,64 @@ def _process_whatsapp_message(msg, contact_name, base_url):
             )
             return
 
-        job_id = uuid.uuid4().hex[:10]
-        stored = f"{job_id}.pdf"
-        path = os.path.join(UPLOADS, stored)
-
         try:
             raw_bytes, fetched_mime = _wa_download_media(media_id)
             effective_mime = fetched_mime or declared_mime
-            if not orig_name:
-                guess_ext = _WA_MIME_TO_EXT.get(effective_mime, ".pdf" if is_pdf else ".jpg")
-                orig_name = f"WhatsApp_{'Doc' if is_pdf else 'Photo'}_{job_id[:4]}{guess_ext}"
-
             if effective_mime == "application/pdf" or orig_name.lower().endswith(".pdf"):
-                with open(path, "wb") as f:
-                    f.write(raw_bytes)
+                pdf_bytes = raw_bytes
             else:
-                pdf_stream = image_stream_to_pdf(BytesIO(raw_bytes))
-                with open(path, "wb") as f:
-                    f.write(pdf_stream.read())
+                pdf_bytes = image_stream_to_pdf(BytesIO(raw_bytes)).read()
 
-            pages = len(PdfReader(path).pages)
-            if pages < 1 or pages > MAX_PAGES:
-                if os.path.exists(path):
-                    os.remove(path)
+            item_pages = len(PdfReader(BytesIO(pdf_bytes)).pages)
+            if item_pages < 1 or item_pages > MAX_PAGES:
                 wa_send_text(
                     from_phone,
-                    f"⚠️ Document has {pages} pages, but the limit is 1 to {MAX_PAGES} pages per job.",
+                    f"⚠️ That file has {item_pages} pages, but the limit is 1 to {MAX_PAGES} pages per job.",
                     preview_url=False
                 )
                 return
 
-            notes_parts = ["Via WhatsApp"]
-            if contact_name:
-                notes_parts.append(f"From {contact_name}")
-            if caption:
-                notes_parts.append(caption)
-            notes = " · ".join(notes_parts)
+            phone_lock = _get_wa_phone_lock(from_phone)
+            with phone_lock:
+                draft = _find_active_wa_draft_job(from_phone)
+                if draft and (int(draft["pages"]) + item_pages <= MAX_PAGES):
+                    job_id = draft["id"]
+                    if not orig_name:
+                        guess_ext = _WA_MIME_TO_EXT.get(effective_mime, ".pdf" if is_pdf else ".jpg")
+                        orig_name = f"WhatsApp_{'Doc' if is_pdf else 'Photo'}_{uuid.uuid4().hex[:4]}{guess_ext}"
 
-            finalize_print_job(job_id, orig_name, stored, path, pages, copies=1, color="bw", duplex=0, notes=notes)
-            job_url = f"{base_url}/job/{job_id}"
-            wa_send_job_link(from_phone, orig_name, pages, job_url)
-            print(f"[WHATSAPP BOT] Created job {job_id} ({orig_name}, {pages}p) for {from_phone}")
+                    items = _load_job_items(draft)
+                    if len(items) == 1 and items[0]["id"] == "__legacy__":
+                        legacy_path = _ensure_item_pdf_local(job_id, "__legacy__")
+                        if legacy_path:
+                            with open(legacy_path, "rb") as lf:
+                                items = [_save_item_pdf_bytes(job_id, items[0]["filename"], lf.read(), source="whatsapp")]
+
+                    new_item = _save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source="whatsapp")
+                    _rebuild_job_from_items(job_id, items + [new_item])
+                    print(f"[WHATSAPP CART] Appended {orig_name} ({item_pages}p) to job {job_id} for {from_phone}")
+                else:
+                    job_id = uuid.uuid4().hex[:10]
+                    stored = f"{job_id}.pdf"
+                    path = os.path.join(UPLOADS, stored)
+                    if not orig_name:
+                        guess_ext = _WA_MIME_TO_EXT.get(effective_mime, ".pdf" if is_pdf else ".jpg")
+                        orig_name = f"WhatsApp_{'Doc' if is_pdf else 'Photo'}_{job_id[:4]}{guess_ext}"
+
+                    new_item = _save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source="whatsapp")
+                    with open(path, "wb") as f:
+                        f.write(pdf_bytes)
+                    display_name, total_pages, notes = _summarize_items([new_item], wa_phone=from_phone)
+                    if contact_name:
+                        notes = f"{notes} · {contact_name}" if notes else f"Via WhatsApp · {contact_name}"
+                    finalize_print_job(
+                        job_id, display_name, stored, path, total_pages,
+                        copies=1, color="bw", duplex=0, notes=notes, wa_phone=from_phone, items=[new_item]
+                    )
+                    print(f"[WHATSAPP CART] Created new job {job_id} ({orig_name}, {item_pages}p) for {from_phone}")
+
+            _schedule_wa_cart_reply(from_phone, job_id, base_url, delay_sec=2.8)
         except (OSError, UnidentifiedImageError, ValueError, TypeError) as e:
-            if os.path.exists(path):
-                os.remove(path)
             print(f"[WHATSAPP BOT FILE ERROR] {e}")
             wa_send_text(
                 from_phone,
@@ -5390,8 +6120,6 @@ def _process_whatsapp_message(msg, contact_name, base_url):
                 preview_url=False
             )
         except Exception as e:
-            if os.path.exists(path):
-                os.remove(path)
             print(f"[WHATSAPP BOT ERROR] {e}")
             wa_send_text(
                 from_phone,
