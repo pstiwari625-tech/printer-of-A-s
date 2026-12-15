@@ -4,6 +4,7 @@ Run:  .venv/bin/python3 app.py
 Open: http://localhost:5001
 """
 import os
+import html as html_lib
 import shutil
 import sqlite3
 import uuid
@@ -74,6 +75,11 @@ WHATSAPP_VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN", "printer-wa-veri
 WHATSAPP_APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "").strip()
 WHATSAPP_BOT_NUMBER = "".join(ch for ch in os.environ.get("WHATSAPP_BOT_NUMBER", "") if ch.isdigit())
 WHATSAPP_GRAPH_VERSION = os.environ.get("WHATSAPP_GRAPH_VERSION", "v21.0").strip()
+
+# Telegram Bot API Settings (Free & Unlimited Testing / Production Channel)
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "printer-tg-secret-2026").strip()
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB
@@ -2288,6 +2294,23 @@ def index():
         <div class="alert-err">{{ error }}</div>
         {% endif %}
 
+        {% if tg_bot_username %}
+        <!-- Telegram Quick Print Banner -->
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; padding: 14px 16px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 12px;">
+          <div style="display: flex; align-items: center; gap: 10px; min-width: 210px; flex: 1;">
+            <span style="display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: rgba(56, 189, 248, 0.16); color: #38BDF8; font-weight: 800; font-size: 16px; flex-shrink: 0;">✈️</span>
+            <div>
+              <div style="font-size: 13.5px; font-weight: 700; color: #FFFFFF;">Send PDFs via Telegram Bot</div>
+              <div style="font-size: 12px; color: var(--text-muted);">Forward PDFs or photos to @{{ tg_bot_username }} — instant edit &amp; pay link!</div>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+            <button type="button" onclick="openChatQrModal('tg')" style="background: rgba(255,255,255,0.06); color: #E4E4E7; border: 1px solid rgba(255,255,255,0.14); padding: 8px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;">QR</button>
+            <a href="https://t.me/{{ tg_bot_username }}?start=hello" target="_blank" rel="noopener" style="display: inline-flex; align-items: center; gap: 6px; background: #38BDF8; color: #082F49; text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 700;">Open Telegram Bot →</a>
+          </div>
+        </div>
+        {% endif %}
+
         {% if wa_bot_number %}
         <!-- WhatsApp Quick Print Banner -->
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; padding: 14px 16px; background: rgba(37, 211, 102, 0.08); border: 1px solid rgba(37, 211, 102, 0.28); border-radius: 12px;">
@@ -2299,7 +2322,7 @@ def index():
             </div>
           </div>
           <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
-            <button type="button" onclick="openWaQrModal()" style="background: rgba(255,255,255,0.06); color: #E4E4E7; border: 1px solid rgba(255,255,255,0.14); padding: 8px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;">QR</button>
+            <button type="button" onclick="openChatQrModal('wa')" style="background: rgba(255,255,255,0.06); color: #E4E4E7; border: 1px solid rgba(255,255,255,0.14); padding: 8px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;">QR</button>
             <a href="https://wa.me/{{ wa_bot_number }}?text=Hello" target="_blank" rel="noopener" style="display: inline-flex; align-items: center; gap: 6px; background: #25D366; color: #052e16; text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 700;">Forward on WhatsApp →</a>
           </div>
         </div>
@@ -2391,15 +2414,15 @@ def index():
           </p>
         </div>
 
-        {% if wa_bot_number %}
-        <!-- WhatsApp QR Modal -->
+        {% if wa_bot_number or tg_bot_username %}
+        <!-- Chat Bot QR Modal (WhatsApp / Telegram) -->
         <div id="wa-qr-modal" onclick="if(event.target===this)this.style.display='none'" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.8); backdrop-filter: blur(8px); z-index: 99998; align-items: center; justify-content: center; padding: 20px;">
-          <div style="background: #18181B; border: 1px solid rgba(37,211,102,0.35); border-radius: 16px; padding: 26px; max-width: 340px; width: 100%; text-align: center;">
-            <h3 style="color: #FFFFFF; font-size: 1.15rem; font-weight: 700; margin: 0 0 6px;">Scan &amp; Forward PDF</h3>
-            <p style="color: var(--text-muted); font-size: 12.5px; margin: 0 0 18px;">Open WhatsApp camera or scanner, then forward your PDF or photo to print.</p>
+          <div style="background: #18181B; border: 1px solid rgba(56,189,248,0.35); border-radius: 16px; padding: 26px; max-width: 340px; width: 100%; text-align: center;">
+            <h3 id="chat-qr-title" style="color: #FFFFFF; font-size: 1.15rem; font-weight: 700; margin: 0 0 6px;">Scan &amp; Forward PDF</h3>
+            <p id="chat-qr-sub" style="color: var(--text-muted); font-size: 12.5px; margin: 0 0 18px;">Scan QR to send PDFs or photos directly from your phone.</p>
             <div id="wa-qr-box" style="background: #FFFFFF; padding: 14px; border-radius: 12px; display: inline-block; margin-bottom: 16px;"></div>
             <div style="display: flex; justify-content: center; gap: 10px;">
-              <a href="/whatsapp-qr" target="_blank" style="background: rgba(37,211,102,0.15); color: #25D366; border: 1px solid rgba(37,211,102,0.35); text-decoration: none; padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;">Print Counter Poster</a>
+              <a id="chat-qr-poster-link" href="/telegram-qr" target="_blank" style="background: rgba(56,189,248,0.15); color: #38BDF8; border: 1px solid rgba(56,189,248,0.35); text-decoration: none; padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;">Print Counter Poster</a>
               <button type="button" onclick="document.getElementById('wa-qr-modal').style.display='none'" style="background: rgba(255,255,255,0.08); color: #FFFFFF; border: none; padding: 9px 18px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;">Close</button>
             </div>
           </div>
@@ -2766,24 +2789,40 @@ def index():
           addFiles(e.dataTransfer.files);
         }
       });
-      let waQrGenerated = false;
-      function openWaQrModal() {
+      function openChatQrModal(mode) {
         const modal = document.getElementById('wa-qr-modal');
         if (!modal) return;
+        const isTg = (mode === 'tg');
+        const qrTarget = isTg
+          ? "https://t.me/{{ tg_bot_username }}?start=hello"
+          : "https://wa.me/{{ wa_bot_number }}?text=Hello";
+        const titleEl = document.getElementById('chat-qr-title');
+        const subEl = document.getElementById('chat-qr-sub');
+        const posterEl = document.getElementById('chat-qr-poster-link');
+        if (titleEl) titleEl.textContent = isTg ? 'Scan for Telegram Print Bot' : 'Scan for WhatsApp Print Bot';
+        if (subEl) subEl.textContent = isTg
+          ? 'Open Telegram camera or QR scanner, tap Start, and forward your PDFs or photos.'
+          : 'Open WhatsApp camera or scanner, then forward your PDF or photo to print.';
+        if (posterEl) {
+          posterEl.href = isTg ? '/telegram-qr' : '/whatsapp-qr';
+          posterEl.style.color = isTg ? '#38BDF8' : '#25D366';
+          posterEl.style.borderColor = isTg ? 'rgba(56,189,248,0.35)' : 'rgba(37,211,102,0.35)';
+          posterEl.style.background = isTg ? 'rgba(56,189,248,0.15)' : 'rgba(37,211,102,0.15)';
+        }
         modal.style.display = 'flex';
-        if (!waQrGenerated && typeof QRCode !== 'undefined') {
+        if (typeof QRCode !== 'undefined') {
           const box = document.getElementById('wa-qr-box');
           box.innerHTML = '';
           new QRCode(box, {
-            text: "https://wa.me/{{ wa_bot_number }}?text=Hello",
+            text: qrTarget,
             width: 196,
             height: 196,
             colorDark: "#111113",
             colorLight: "#FFFFFF"
           });
-          waQrGenerated = true;
         }
       }
+      function openWaQrModal() { openChatQrModal('wa'); }
     </script>
 
     <!-- Full-Screen Mobile Document Editor & Print Customization -->
@@ -3175,7 +3214,8 @@ def index():
         <button type="submit" id="mde-confirm-ok" value="confirm" class="mde-primary-cta">Confirm</button>
       </form>
     </dialog>
-    """, cur=CURRENCY, p=PRICE_PER_PAGE, p_duplex_bw=BW_DUPLEX_PRICE, error=request.args.get("error"), wa_bot_number=WHATSAPP_BOT_NUMBER)
+    """, cur=CURRENCY, p=PRICE_PER_PAGE, p_duplex_bw=BW_DUPLEX_PRICE, error=request.args.get("error"),
+       wa_bot_number=WHATSAPP_BOT_NUMBER, tg_bot_username=TELEGRAM_BOT_USERNAME)
 
 
 def _job_items_dir(job_id):
@@ -3188,6 +3228,24 @@ def _job_item_path(job_id, item_id):
     return os.path.join(_job_items_dir(job_id), f"{item_id}.pdf")
 
 
+def _is_tg_channel(channel_id):
+    return str(channel_id or "").startswith("tg:")
+
+
+def _tg_chat_id(channel_id):
+    return str(channel_id or "")[3:] if _is_tg_channel(channel_id) else ""
+
+
+def _chat_source_name(channel_id):
+    if not channel_id:
+        return "web"
+    return "telegram" if _is_tg_channel(channel_id) else "whatsapp"
+
+
+def _chat_channel_label(channel_id):
+    return "Telegram" if _is_tg_channel(channel_id) else "WhatsApp"
+
+
 def _load_job_items(job_row):
     raw = _row_val(job_row, "items_json", "[]")
     try:
@@ -3196,29 +3254,31 @@ def _load_job_items(job_row):
             return items
     except Exception:
         pass
+    wa_phone = _row_val(job_row, "wa_phone", "")
     return [{
         "id": "__legacy__",
         "filename": job_row["filename"],
         "pages": int(job_row["pages"]),
-        "source": "whatsapp" if _row_val(job_row, "wa_phone", "") else "web"
+        "source": _chat_source_name(wa_phone)
     }]
 
 
 def _summarize_items(items, wa_phone=""):
     names = [it.get("filename", "Document.pdf") for it in items]
     total_pages = sum(int(it.get("pages", 1)) for it in items)
+    via_prefix = f"Via {_chat_channel_label(wa_phone)}" if wa_phone else ""
     if len(names) == 0:
         display_name = "Document.pdf"
         notes = ""
     elif len(names) == 1:
         display_name = names[0]
-        notes = "Via WhatsApp" if wa_phone else ""
+        notes = via_prefix
     elif len(names) == 2:
         display_name = f"{names[0]} + {names[1]}"
-        notes = ("Via WhatsApp · " if wa_phone else "") + ", ".join(names)
+        notes = (via_prefix + " · " if via_prefix else "") + ", ".join(names)
     else:
         display_name = f"{names[0]} (+{len(names)-1} documents)"
-        notes = ("Via WhatsApp · " if wa_phone else "") + ", ".join(names)
+        notes = (via_prefix + " · " if via_prefix else "") + ", ".join(names)
     return display_name, total_pages, notes
 
 
@@ -3553,6 +3613,7 @@ def job(job_id):
 
     job_items = _load_job_items(j)
     wa_phone = _row_val(j, "wa_phone", "")
+    is_tg_linked = _is_tg_channel(wa_phone)
 
     return render_page("""
     <div class="card">
@@ -3561,9 +3622,15 @@ def job(job_id):
           <h1 class="page-title" style="font-size: 1.9rem;">Job Specifications</h1>
           <p class="page-sub" id="job-header-sub" style="margin-bottom: 8px;">{{ j['filename'] }} ({{ j['pages'] }} pages)</p>
           {% if wa_phone %}
-          <div style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #25D366; background: rgba(37,211,102,0.1); border: 1px solid rgba(37,211,102,0.28); padding: 4px 10px; border-radius: 999px; margin-bottom: 12px;">
-            💬 Linked to WhatsApp · Forward more files in chat or edit below
-          </div>
+            {% if is_tg_linked %}
+            <div style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #38BDF8; background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.28); padding: 4px 10px; border-radius: 999px; margin-bottom: 12px;">
+              ✈️ Linked to Telegram · Forward more files in bot or edit below
+            </div>
+            {% else %}
+            <div style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #25D366; background: rgba(37,211,102,0.1); border: 1px solid rgba(37,211,102,0.28); padding: 4px 10px; border-radius: 999px; margin-bottom: 12px;">
+              💬 Linked to WhatsApp · Forward more files in chat or edit below
+            </div>
+            {% endif %}
           {% endif %}
         </div>
         <span class="tag {{ j['status'] }}" id="job-status-tag">{{ j['status'] }}</span>
@@ -3602,7 +3669,9 @@ def job(job_id):
             <div style="min-width: 0; flex: 1;">
               <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                 <span style="font-size: 13px; font-weight: 600; color: #FFFFFF; word-break: break-word;">{{ it['filename'] }}</span>
-                {% if it.get('source') == 'whatsapp' %}
+                {% if it.get('source') == 'telegram' %}
+                <span style="font-size: 10.5px; font-weight: 700; color: #38BDF8; background: rgba(56,189,248,0.12); padding: 2px 6px; border-radius: 999px;">Telegram</span>
+                {% elif it.get('source') == 'whatsapp' %}
                 <span style="font-size: 10.5px; font-weight: 700; color: #25D366; background: rgba(37,211,102,0.12); padding: 2px 6px; border-radius: 999px;">WhatsApp</span>
                 {% endif %}
               </div>
@@ -3972,9 +4041,12 @@ def job(job_id):
           const list = document.getElementById('job-items-list');
           if (list && Array.isArray(data.items)) {
             list.innerHTML = data.items.map((it, idx) => {
-              const waBadge = it.source === 'whatsapp'
-                ? `<span style="font-size: 10.5px; font-weight: 700; color: #25D366; background: rgba(37,211,102,0.12); padding: 2px 6px; border-radius: 999px;">WhatsApp</span>`
-                : '';
+              let waBadge = '';
+              if (it.source === 'telegram') {
+                waBadge = `<span style="font-size: 10.5px; font-weight: 700; color: #38BDF8; background: rgba(56,189,248,0.12); padding: 2px 6px; border-radius: 999px;">Telegram</span>`;
+              } else if (it.source === 'whatsapp') {
+                waBadge = `<span style="font-size: 10.5px; font-weight: 700; color: #25D366; background: rgba(37,211,102,0.12); padding: 2px 6px; border-radius: 999px;">WhatsApp</span>`;
+              }
               const canEditItem = it.id !== '__legacy__';
               const upBtn = (canEditItem && idx > 0)
                 ? `<button type="button" onclick="moveJobItem('${it.id}', 'up')" title="Move Up" style="background: rgba(255,255,255,0.07); color: #E4E4E7; border: none; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;">↑</button>`
@@ -4092,7 +4164,8 @@ def job(job_id):
     </div>
     """, j=j, cur=CURRENCY, p=PRICE_PER_PAGE, p_duplex_bw=BW_DUPLEX_PRICE,
        rate=get_rate(j["color"], j["duplex"]),
-       upi_vpa=UPI_VPA, upi_name=UPI_NAME, cf_session=cf_session, job_items=job_items, wa_phone=wa_phone)
+       upi_vpa=UPI_VPA, upi_name=UPI_NAME, cf_session=cf_session,
+       job_items=job_items, wa_phone=wa_phone, is_tg_linked=is_tg_linked)
 
 
 def _job_snapshot_response(job_id):
@@ -4510,11 +4583,18 @@ def queue():
                   You are <strong>#{{ your_pos }} in line</strong> ({{ your_pos - 1 }} document{% if your_pos > 2 %}s{% endif %} ahead of yours). Your queue number will descend automatically.
                 {% endif %}
               </div>
-              {% if your_wa_phone and wa_bot_number %}
-              <div style="margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                <span style="font-size: 12.5px; color: #25D366; font-weight: 700;" id="wa-redirect-note">✅ Queue #{{ your_pos }} sent to your WhatsApp!</span>
-                <a href="https://wa.me/{{ wa_bot_number }}" style="display: inline-flex; align-items: center; gap: 6px; background: #25D366; color: #052e16; text-decoration: none; padding: 7px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 700;">Return to WhatsApp →</a>
-              </div>
+              {% if your_wa_phone %}
+                {% if your_is_tg and tg_bot_username %}
+                <div style="margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                  <span style="font-size: 12.5px; color: #38BDF8; font-weight: 700;" id="wa-redirect-note">✅ Queue #{{ your_pos }} sent to your Telegram!</span>
+                  <a href="https://t.me/{{ tg_bot_username }}" style="display: inline-flex; align-items: center; gap: 6px; background: #38BDF8; color: #082F49; text-decoration: none; padding: 7px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 700;">Return to Telegram →</a>
+                </div>
+                {% elif not your_is_tg and wa_bot_number %}
+                <div style="margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                  <span style="font-size: 12.5px; color: #25D366; font-weight: 700;" id="wa-redirect-note">✅ Queue #{{ your_pos }} sent to your WhatsApp!</span>
+                  <a href="https://wa.me/{{ wa_bot_number }}" style="display: inline-flex; align-items: center; gap: 6px; background: #25D366; color: #052e16; text-decoration: none; padding: 7px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 700;">Return to WhatsApp →</a>
+                </div>
+                {% endif %}
               {% endif %}
             </div>
           </div>
@@ -4587,18 +4667,22 @@ def queue():
     </section>
 
     <script>
-      {% if your_job and your_wa_phone and wa_bot_number %}
+      {% if your_job and your_wa_phone %}
+        {% set _ret_url = ("https://t.me/" ~ tg_bot_username) if (your_is_tg and tg_bot_username) else (("https://wa.me/" ~ wa_bot_number) if (not your_is_tg and wa_bot_number) else "") %}
+        {% set _ret_name = "Telegram" if your_is_tg else "WhatsApp" %}
+        {% if _ret_url %}
       (function() {
         const key = 'wa_redirected_{{ your_job["id"] }}';
         if (!sessionStorage.getItem(key)) {
           sessionStorage.setItem(key, '1');
           const note = document.getElementById('wa-redirect-note');
-          if (note) note.textContent = '✅ Queue #{{ your_pos or "" }} sent to WhatsApp! Returning to WhatsApp in 3s...';
+          if (note) note.textContent = '✅ Queue #{{ your_pos or "" }} sent to {{ _ret_name }}! Returning to {{ _ret_name }} in 3s...';
           setTimeout(() => {
-            window.location.href = 'https://wa.me/{{ wa_bot_number }}';
+            window.location.href = '{{ _ret_url }}';
           }, 2600);
         }
       })();
+        {% endif %}
       {% endif %}
 
       // Live Auto-Refresh: Polls every 3.5 seconds to descend queue numbers live as printing happens
@@ -4617,7 +4701,9 @@ def queue():
       }, 3500);
     </script>
     """, all_rows=all_rows, active_rows=active_rows, queue_map=queue_map, just=just, your_job=your_job, your_pos=your_pos,
-       your_wa_phone=(_row_val(your_job, "wa_phone", "") if your_job else ""), wa_bot_number=WHATSAPP_BOT_NUMBER)
+       your_wa_phone=(_row_val(your_job, "wa_phone", "") if your_job else ""),
+       your_is_tg=(_is_tg_channel(_row_val(your_job, "wa_phone", "")) if your_job else False),
+       wa_bot_number=WHATSAPP_BOT_NUMBER, tg_bot_username=TELEGRAM_BOT_USERNAME)
 
 
 # ---------- Informational & Compliance Pages ----------
@@ -6139,30 +6225,26 @@ def _get_wa_phone_lock(wa_phone):
         return lock
 
 
-@app.get("/whatsapp-qr")
-def whatsapp_qr_poster():
-    """Printable shop counter QR poster that links directly to WhatsApp with 'Hello'."""
-    wa_link = f"https://wa.me/{WHATSAPP_BOT_NUMBER}?text=Hello" if WHATSAPP_BOT_NUMBER else ""
+def _render_chat_qr_poster(platform_name, badge_color, badge_bg, border_color, deep_link, bot_label, steps, missing_env):
     return render_page("""
     <div style="max-width: 560px; margin: 20px auto;">
       <div style="background: #FFFFFF; color: #111113; border-radius: 20px; padding: 36px 28px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.4);">
-        <div style="display: inline-block; background: #DCFCE7; color: #166534; font-weight: 800; font-size: 12px; letter-spacing: 0.8px; padding: 6px 14px; border-radius: 999px; text-transform: uppercase; margin-bottom: 14px;">
+        <div style="display: inline-block; background: {{ badge_bg }}; color: {{ badge_color }}; font-weight: 800; font-size: 12px; letter-spacing: 0.8px; padding: 6px 14px; border-radius: 999px; text-transform: uppercase; margin-bottom: 14px;">
           Scan &amp; Print in 30 Seconds
         </div>
-        <h1 style="font-size: 2rem; font-weight: 800; margin: 0 0 8px; color: #09090B;">Printer of A's · WhatsApp Print</h1>
+        <h1 style="font-size: 2rem; font-weight: 800; margin: 0 0 8px; color: #09090B;">Printer of A's · {{ platform_name }} Print</h1>
         <p style="color: #52525B; font-size: 14.5px; margin: 0 0 24px;">No app needed. No searching phone folders.</p>
 
-        {% if wa_link %}
-        <div id="poster-qr-box" style="display: inline-block; padding: 16px; border: 3px solid #25D366; border-radius: 16px; background: #FFFFFF; margin-bottom: 22px;"></div>
+        {% if deep_link %}
+        <div id="poster-qr-box" style="display: inline-block; padding: 16px; border: 3px solid {{ border_color }}; border-radius: 16px; background: #FFFFFF; margin-bottom: 22px;"></div>
         <div style="text-align: left; background: #F4F4F5; border-radius: 14px; padding: 18px 20px; font-size: 14px; color: #18181B; line-height: 1.7;">
-          <div><strong>1.</strong> Scan QR → opens WhatsApp with <strong>"Hello"</strong></div>
-          <div><strong>2.</strong> Forward <strong>all your PDFs / Photos</strong> to the chat</div>
-          <div><strong>3.</strong> Tap the reply link to <strong>Edit, Pick Copies &amp; Pay UPI</strong></div>
-          <div><strong>4.</strong> Get your <strong>Queue #</strong> on WhatsApp &amp; collect printout</div>
+          {% for st in steps %}
+          <div>{{ st|safe }}</div>
+          {% endfor %}
         </div>
-        <div style="margin-top: 18px; font-size: 12px; color: #71717A;">WhatsApp Bot: +{{ wa_bot_number }}</div>
+        <div style="margin-top: 18px; font-size: 12px; color: #71717A;">{{ bot_label }}</div>
         {% else %}
-        <p style="color: #B91C1C; font-weight: 600;">Set WHATSAPP_BOT_NUMBER in Render Environment to activate your shop QR poster.</p>
+        <p style="color: #B91C1C; font-weight: 600;">Set {{ missing_env }} in Render Environment to activate your shop QR poster.</p>
         {% endif %}
       </div>
       <div style="display: flex; justify-content: center; gap: 12px; margin-top: 18px;">
@@ -6173,7 +6255,7 @@ def whatsapp_qr_poster():
     <script>
       if (typeof QRCode !== 'undefined' && document.getElementById('poster-qr-box')) {
         new QRCode(document.getElementById('poster-qr-box'), {
-          text: "{{ wa_link }}",
+          text: "{{ deep_link }}",
           width: 240,
           height: 240,
           colorDark: "#09090B",
@@ -6181,7 +6263,50 @@ def whatsapp_qr_poster():
         });
       }
     </script>
-    """, wa_link=wa_link, wa_bot_number=WHATSAPP_BOT_NUMBER)
+    """, platform_name=platform_name, badge_color=badge_color, badge_bg=badge_bg, border_color=border_color,
+       deep_link=deep_link, bot_label=bot_label, steps=steps, missing_env=missing_env)
+
+
+@app.get("/whatsapp-qr")
+def whatsapp_qr_poster():
+    """Printable shop counter QR poster that links directly to WhatsApp with 'Hello'."""
+    wa_link = f"https://wa.me/{WHATSAPP_BOT_NUMBER}?text=Hello" if WHATSAPP_BOT_NUMBER else ""
+    return _render_chat_qr_poster(
+        platform_name="WhatsApp",
+        badge_color="#166534",
+        badge_bg="#DCFCE7",
+        border_color="#25D366",
+        deep_link=wa_link,
+        bot_label=f"WhatsApp Bot: +{WHATSAPP_BOT_NUMBER}",
+        steps=[
+            '<strong>1.</strong> Scan QR → opens WhatsApp with <strong>"Hello"</strong>',
+            '<strong>2.</strong> Forward <strong>all your PDFs / Photos</strong> to the chat',
+            '<strong>3.</strong> Tap the reply link to <strong>Edit, Pick Copies &amp; Pay UPI</strong>',
+            '<strong>4.</strong> Get your <strong>Queue #</strong> on WhatsApp &amp; collect printout',
+        ],
+        missing_env="WHATSAPP_BOT_NUMBER"
+    )
+
+
+@app.get("/telegram-qr")
+def telegram_qr_poster():
+    """Printable shop counter QR poster that links directly to Telegram Bot with /start hello."""
+    tg_link = f"https://t.me/{TELEGRAM_BOT_USERNAME}?start=hello" if TELEGRAM_BOT_USERNAME else ""
+    return _render_chat_qr_poster(
+        platform_name="Telegram",
+        badge_color="#075985",
+        badge_bg="#E0F2FE",
+        border_color="#38BDF8",
+        deep_link=tg_link,
+        bot_label=f"Telegram Bot: @{TELEGRAM_BOT_USERNAME}",
+        steps=[
+            '<strong>1.</strong> Scan QR → opens Telegram Bot &amp; tap <strong>Start</strong>',
+            '<strong>2.</strong> Forward <strong>all your PDFs / Photos</strong> to the bot',
+            '<strong>3.</strong> Tap the reply link to <strong>Edit, Pick Copies &amp; Pay UPI</strong>',
+            '<strong>4.</strong> Get your <strong>Queue #</strong> on Telegram &amp; collect printout',
+        ],
+        missing_env="TELEGRAM_BOT_USERNAME"
+    )
 
 
 _WA_MIME_TO_EXT = {
@@ -6300,27 +6425,31 @@ def wa_send_text(to_phone, text, preview_url=True):
     })
 
 
-def wa_send_job_link(to_phone, filename, pages, job_url, items=None):
-    """Sends an interactive CTA URL button summarizing the user's cart with plain-text fallback."""
+def _format_cart_summary_lines(filename, pages, items=None):
     bw_est = pages * PRICE_PER_PAGE["bw"]
     bw_duplex_est = pages * BW_DUPLEX_PRICE
     color_est = pages * PRICE_PER_PAGE["color"]
     bw_duplex_str = f"{bw_duplex_est:.2f}".rstrip("0").rstrip(".")
-    item_lines = ""
     if items and len(items) > 1:
         listed = [f"• {it.get('filename', 'Doc')} ({it.get('pages', 1)}p)" for it in items[:5]]
         if len(items) > 5:
             listed.append(f"• ...and {len(items) - 5} more file(s)")
-        item_lines = "\n".join(listed) + "\n"
+        item_lines = "\n".join(listed)
     else:
-        item_lines = f"📄 *File:* {filename}\n"
-
+        item_lines = f"📄 File: {filename}"
     count_label = f"{len(items)} files · " if items and len(items) > 1 else ""
+    rate_line = f"{CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{bw_duplex_str} (B&W Duplex) / {CURRENCY}{color_est:.0f} (Color)"
+    return item_lines, count_label, rate_line
+
+
+def wa_send_job_link(to_phone, filename, pages, job_url, items=None):
+    """Sends an interactive CTA URL button summarizing the user's cart with plain-text fallback."""
+    item_lines, count_label, rate_line = _format_cart_summary_lines(filename, pages, items)
     body_text = (
         f"✅ *Your Print Cart is Ready!*\n\n"
-        f"{item_lines}"
+        f"{item_lines}\n"
         f"📃 *Total:* {count_label}{pages} page{'s' if pages != 1 else ''}\n"
-        f"💰 *From:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{bw_duplex_str} (B&W Duplex) / {CURRENCY}{color_est:.0f} (Color)\n\n"
+        f"💰 *From:* {rate_line}\n\n"
         f"Tap below to edit files, choose copies/color & pay via UPI (or keep forwarding more files here):"
     )
 
@@ -6345,24 +6474,106 @@ def wa_send_job_link(to_phone, filename, pages, job_url, items=None):
     if not ok:
         fallback_text = (
             f"✅ *Your Print Cart is Ready!*\n\n"
-            f"{item_lines}"
+            f"{item_lines}\n"
             f"📃 *Total:* {count_label}{pages} page{'s' if pages != 1 else ''}\n"
-            f"💰 *From:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{color_est:.0f} (Color)\n\n"
+            f"💰 *From:* {rate_line}\n\n"
             f"👉 *Edit, Customize & Pay here:*\n{job_url}"
         )
         wa_send_text(to_phone, fallback_text, preview_url=True)
 
 
+# ---------- Telegram Bot API Helpers ----------
+def _tg_api_call(method, payload=None):
+    if not TELEGRAM_BOT_TOKEN:
+        return False, "Missing TELEGRAM_BOT_TOKEN"
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"User-Agent": "PrinterOfAs/1.0"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return True, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err = e.read().decode("utf-8", errors="ignore")
+        print(f"[TELEGRAM API ERROR] {method} HTTP {e.code}: {err}")
+        return False, err
+    except Exception as e:
+        print(f"[TELEGRAM ERROR] {method}: {e}")
+        return False, str(e)
+
+
+def _tg_download_file(file_id):
+    ok, info = _tg_api_call(f"getFile?file_id={urllib.parse.quote(str(file_id))}")
+    if not ok or not isinstance(info, dict) or not info.get("ok"):
+        raise RuntimeError(f"Telegram getFile failed: {info}")
+    res = info.get("result") or {}
+    file_path = res.get("file_path")
+    if not file_path:
+        raise RuntimeError("Telegram getFile returned no file_path")
+    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+    req = urllib.request.Request(dl_url, headers={"User-Agent": "PrinterOfAs/1.0"}, method="GET")
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        return resp.read(), file_path
+
+
+def tg_send_text(chat_id, text, reply_markup=None):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": False
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return _tg_api_call("sendMessage", payload)
+
+
+def tg_send_job_link(chat_id, filename, pages, job_url, items=None):
+    item_lines, count_label, rate_line = _format_cart_summary_lines(filename, pages, items)
+    safe_lines = html_lib.escape(item_lines)
+    safe_rate = html_lib.escape(rate_line)
+    msg = (
+        f"✅ <b>Your Print Cart is Ready!</b>\n\n"
+        f"{safe_lines}\n"
+        f"📃 <b>Total:</b> {count_label}{pages} page{'s' if pages != 1 else ''}\n"
+        f"💰 <b>From:</b> {safe_rate}\n\n"
+        f"Tap below to edit files, choose copies/color &amp; pay via UPI (or keep forwarding more files here):"
+    )
+    tg_send_text(
+        chat_id,
+        msg,
+        reply_markup={"inline_keyboard": [[{"text": "Edit, Customize & Pay →", "url": job_url}]]}
+    )
+
+
+def chat_send_text(channel_id, text, html_text=None):
+    if _is_tg_channel(channel_id):
+        body = html_text if html_text is not None else html_lib.escape(text)
+        return tg_send_text(_tg_chat_id(channel_id), body)
+    return wa_send_text(channel_id, text, preview_url=True)
+
+
+def chat_send_job_link(channel_id, filename, pages, job_url, items=None):
+    if _is_tg_channel(channel_id):
+        return tg_send_job_link(_tg_chat_id(channel_id), filename, pages, job_url, items=items)
+    return wa_send_job_link(channel_id, filename, pages, job_url, items=items)
+
+
 def notify_whatsapp_payment_success(job_id, base_url="https://printer-of-a-s.onrender.com"):
-    """Atomically marks wa_notified=1 and dispatches the Queue # confirmation on WhatsApp."""
-    if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
-        return False
+    """Atomically marks wa_notified=1 and dispatches Queue # confirmation on WhatsApp or Telegram."""
     con = get_db()
     row = con.execute("SELECT wa_phone, wa_notified FROM jobs WHERE id=?", (job_id,)).fetchone()
     if not row:
         return False
-    wa_phone = _row_val(row, "wa_phone", "")
-    if not wa_phone or int(_row_val(row, "wa_notified", 0)) == 1:
+    channel_id = _row_val(row, "wa_phone", "")
+    if not channel_id or int(_row_val(row, "wa_notified", 0)) == 1:
+        return False
+    if _is_tg_channel(channel_id):
+        if not TELEGRAM_BOT_TOKEN:
+            return False
+    elif not (WHATSAPP_TOKEN and WHATSAPP_PHONE_ID):
         return False
 
     with con:
@@ -6384,30 +6595,45 @@ def notify_whatsapp_payment_success(job_id, base_url="https://printer-of-a-s.onr
                        ORDER BY CASE WHEN status='printing' THEN 0 ELSE 1 END, created ASC"""
                 ).fetchall()
                 q_pos = next((idx for idx, r in enumerate(active_rows, start=1) if r["id"] == job_id), None)
-                pos_line = (
-                    f"🖨️ *Your Queue Number: #{q_pos}* ({'Next up!' if q_pos == 1 else f'{q_pos - 1} ahead'})"
-                    if q_pos else "🖨️ *Status:* Printing / Completed"
+                pos_txt = (
+                    f"#{q_pos} ({'Next up!' if q_pos == 1 else f'{q_pos - 1} ahead'})"
+                    if q_pos else "Printing / Completed"
                 )
                 utr_txt = _row_val(jrow, "utr_number", "") or "Confirmed"
                 color_txt = "Color" if jrow["color"] == "color" else "B&W"
-                msg_text = (
-                    f"✅ *Payment Successful!*\n\n"
-                    f"{pos_line}\n"
-                    f"📄 *Documents:* {jrow['filename']} ({jrow['pages']}p × {jrow['copies']} {color_txt})\n"
-                    f"💰 *Paid:* {CURRENCY}{float(jrow['amount']):.2f} (Ref: {utr_txt})\n\n"
-                    f"📍 Live Queue Status:\n{base_url}/queue?just={job_id}"
-                )
-                wa_send_text(wa_phone, msg_text, preview_url=True)
-                print(f"[WHATSAPP QUEUE ALERT] Sent Queue #{q_pos} for job {job_id} to {wa_phone}")
-            except Exception as e:
-                print(f"[WHATSAPP QUEUE ALERT ERROR] {job_id}: {e}")
+                queue_url = f"{base_url}/queue?just={job_id}"
 
-    threading.Thread(target=_send_queue_worker, daemon=True, name=f"WAQueue-{job_id[:6]}").start()
+                if _is_tg_channel(channel_id):
+                    html_msg = (
+                        f"✅ <b>Payment Successful!</b>\n\n"
+                        f"🖨️ <b>Your Queue Number:</b> {html_lib.escape(pos_txt)}\n"
+                        f"📄 <b>Documents:</b> {html_lib.escape(jrow['filename'])} ({jrow['pages']}p × {jrow['copies']} {color_txt})\n"
+                        f"💰 <b>Paid:</b> {CURRENCY}{float(jrow['amount']):.2f} (Ref: {html_lib.escape(str(utr_txt))})"
+                    )
+                    tg_send_text(
+                        _tg_chat_id(channel_id),
+                        html_msg,
+                        reply_markup={"inline_keyboard": [[{"text": "Track Live Queue →", "url": queue_url}]]}
+                    )
+                else:
+                    msg_text = (
+                        f"✅ *Payment Successful!*\n\n"
+                        f"🖨️ *Your Queue Number: {pos_txt}*\n"
+                        f"📄 *Documents:* {jrow['filename']} ({jrow['pages']}p × {jrow['copies']} {color_txt})\n"
+                        f"💰 *Paid:* {CURRENCY}{float(jrow['amount']):.2f} (Ref: {utr_txt})\n\n"
+                        f"📍 Live Queue Status:\n{queue_url}"
+                    )
+                    wa_send_text(channel_id, msg_text, preview_url=True)
+                print(f"[CHAT QUEUE ALERT] Sent Queue {pos_txt} for job {job_id} to {channel_id}")
+            except Exception as e:
+                print(f"[CHAT QUEUE ALERT ERROR] {job_id}: {e}")
+
+    threading.Thread(target=_send_queue_worker, daemon=True, name=f"ChatQueue-{job_id[:6]}").start()
     return True
 
 
 def _find_active_wa_draft_job(wa_phone):
-    """Finds the user's latest pending_payment WhatsApp cart job (local SQLite or Supabase)."""
+    """Finds the user's latest pending_payment chat cart job (local SQLite or Supabase)."""
     con = get_db()
     row = con.execute(
         "SELECT * FROM jobs WHERE wa_phone=? AND status='pending_payment' ORDER BY created DESC LIMIT 1",
@@ -6426,9 +6652,9 @@ def _find_active_wa_draft_job(wa_phone):
     return None
 
 
-def _schedule_wa_cart_reply(from_phone, job_id, base_url, delay_sec=2.8):
+def _schedule_wa_cart_reply(channel_id, job_id, base_url, delay_sec=2.8):
     """Debounces rapid multi-file forwards so the user receives 1 clean summary link."""
-    key = (from_phone, job_id)
+    key = (channel_id, job_id)
 
     def _fire():
         with _WA_DEBOUNCE_GUARD:
@@ -6439,21 +6665,111 @@ def _schedule_wa_cart_reply(from_phone, job_id, base_url, delay_sec=2.8):
             if not row or row["status"] != "pending_payment":
                 return
             items = _load_job_items(row)
-            wa_send_job_link(from_phone, row["filename"], int(row["pages"]), f"{base_url}/job/{job_id}", items=items)
+            chat_send_job_link(channel_id, row["filename"], int(row["pages"]), f"{base_url}/job/{job_id}", items=items)
 
     with _WA_DEBOUNCE_GUARD:
         old = _WA_DEBOUNCE_TIMERS.get(key)
         if old:
             old.cancel()
-        if delay_sec <= 0:
-            pass
-        else:
+        if delay_sec > 0:
             t = threading.Timer(delay_sec, _fire)
             t.daemon = True
             _WA_DEBOUNCE_TIMERS[key] = t
             t.start()
             return
     _fire()
+
+
+def _handle_chat_text(channel_id, text_body, base_url):
+    cmd = (text_body or "").strip().lower()
+    con = get_db()
+    is_tg = _is_tg_channel(channel_id)
+    new_hint = "/new" if is_tg else "*NEW*"
+
+    if cmd in ("new", "/new", "reset", "/reset", "clear", "fresh"):
+        with con:
+            con.execute("UPDATE jobs SET wa_phone='' WHERE wa_phone=? AND status='pending_payment'", (channel_id,))
+        chat_send_text(
+            channel_id,
+            "🔄 *Fresh Print Cart Ready!*\n\nForward all your new PDFs or photos here, and I'll send you a link to edit, customize & pay.",
+            html_text="🔄 <b>Fresh Print Cart Ready!</b>\n\nForward all your new PDFs or photos here, and I'll send you a link to edit, customize &amp; pay."
+        )
+        return
+
+    draft = _find_active_wa_draft_job(channel_id)
+    if draft:
+        items = _load_job_items(draft)
+        job_url = f"{base_url}/job/{draft['id']}"
+        if is_tg:
+            tg_send_text(
+                _tg_chat_id(channel_id),
+                f"👋 Hello! You already have <b>{len(items)} file(s)</b> ({draft['pages']} pages) in your current cart.\n\n"
+                f"• Forward more PDFs/photos to add them\n"
+                f"• Send <code>/new</code> to clear and start fresh",
+                reply_markup={"inline_keyboard": [[{"text": "Edit & Pay Current Cart →", "url": job_url}]]}
+            )
+        else:
+            wa_send_text(
+                channel_id,
+                f"👋 Hello! You already have *{len(items)} file(s)* ({draft['pages']} pages) in your current cart.\n\n"
+                f"• Forward more PDFs/photos to add them\n"
+                f"• Tap to edit & pay: {job_url}\n"
+                f"• Reply {new_hint} to clear and start fresh",
+                preview_url=True
+            )
+    else:
+        chat_send_text(
+            channel_id,
+            "👋 *Hello! Welcome to Printer of A's*\n\n"
+            "Forward *one or multiple PDFs / photos* right here.\n"
+            "I'll bundle them together and send you a 1-tap link to *edit files, pick B&W/Color, Copies & pay via UPI*!",
+            html_text="👋 <b>Hello! Welcome to Printer of A's</b>\n\nForward <b>one or multiple PDFs / photos</b> right here.\nI'll bundle them together and send you a 1-tap link to <b>edit files, pick B&amp;W/Color, Copies &amp; pay via UPI</b>!"
+        )
+
+
+def _ingest_chat_pdf_bytes(channel_id, orig_name, pdf_bytes, contact_name, base_url):
+    item_pages = len(PdfReader(BytesIO(pdf_bytes)).pages)
+    if item_pages < 1 or item_pages > MAX_PAGES:
+        chat_send_text(
+            channel_id,
+            f"⚠️ That file has {item_pages} pages, but the limit is 1 to {MAX_PAGES} pages per job."
+        )
+        return
+
+    src_name = _chat_source_name(channel_id)
+    channel_label = _chat_channel_label(channel_id)
+    phone_lock = _get_wa_phone_lock(channel_id)
+    with phone_lock:
+        draft = _find_active_wa_draft_job(channel_id)
+        if draft and (int(draft["pages"]) + item_pages <= MAX_PAGES):
+            job_id = draft["id"]
+            items = _load_job_items(draft)
+            if len(items) == 1 and items[0]["id"] == "__legacy__":
+                legacy_path = _ensure_item_pdf_local(job_id, "__legacy__")
+                if legacy_path:
+                    with open(legacy_path, "rb") as lf:
+                        items = [_save_item_pdf_bytes(job_id, items[0]["filename"], lf.read(), source=src_name)]
+
+            new_item = _save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source=src_name)
+            _rebuild_job_from_items(job_id, items + [new_item])
+            print(f"[{channel_label.upper()} CART] Appended {orig_name} ({item_pages}p) to job {job_id} for {channel_id}")
+        else:
+            job_id = uuid.uuid4().hex[:10]
+            stored = f"{job_id}.pdf"
+            path = os.path.join(UPLOADS, stored)
+            new_item = _save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source=src_name)
+            with open(path, "wb") as f:
+                f.write(pdf_bytes)
+            display_name, total_pages, notes = _summarize_items([new_item], wa_phone=channel_id)
+            if contact_name:
+                notes = f"{notes} · {contact_name}" if notes else f"Via {channel_label} · {contact_name}"
+            finalize_print_job(
+                job_id, display_name, stored, path, total_pages,
+                copies=1, color="bw", duplex=0, notes=notes, wa_phone=channel_id, items=[new_item]
+            )
+            print(f"[{channel_label.upper()} CART] Created new job {job_id} ({orig_name}, {item_pages}p) for {channel_id}")
+
+    _schedule_wa_cart_reply(channel_id, job_id, base_url, delay_sec=2.8)
 
 
 def _process_whatsapp_message(msg, contact_name, base_url):
@@ -6468,37 +6784,7 @@ def _process_whatsapp_message(msg, contact_name, base_url):
             return
 
         if msg_type == "text":
-            body = ((msg.get("text") or {}).get("body") or "").strip().lower()
-            con = get_db()
-            if body in ("new", "reset", "clear", "fresh"):
-                with con:
-                    con.execute("UPDATE jobs SET wa_phone='' WHERE wa_phone=? AND status='pending_payment'", (from_phone,))
-                wa_send_text(
-                    from_phone,
-                    "🔄 *Fresh Print Cart Ready!*\n\nForward all your new PDFs or photos here, and I'll send you a link to edit, customize & pay.",
-                    preview_url=False
-                )
-                return
-
-            draft = _find_active_wa_draft_job(from_phone)
-            if draft:
-                items = _load_job_items(draft)
-                wa_send_text(
-                    from_phone,
-                    f"👋 Hello! You already have *{len(items)} file(s)* ({draft['pages']} pages) in your current cart.\n\n"
-                    f"• Forward more PDFs/photos to add them\n"
-                    f"• Tap to edit & pay: {base_url}/job/{draft['id']}\n"
-                    f"• Reply *NEW* to clear and start fresh",
-                    preview_url=True
-                )
-            else:
-                wa_send_text(
-                    from_phone,
-                    f"👋 *Hello! Welcome to Printer of A's*\n\n"
-                    f"Forward *one or multiple PDFs / photos* right here.\n"
-                    f"I'll bundle them together and send you a 1-tap link to *edit files, pick B&W/Color, Copies & pay via UPI*!",
-                    preview_url=False
-                )
+            _handle_chat_text(from_phone, (msg.get("text") or {}).get("body", ""), base_url)
             return
 
         if msg_type not in ("document", "image"):
@@ -6532,60 +6818,16 @@ def _process_whatsapp_message(msg, contact_name, base_url):
         try:
             raw_bytes, fetched_mime = _wa_download_media(media_id)
             effective_mime = fetched_mime or declared_mime
+            if not orig_name:
+                guess_ext = _WA_MIME_TO_EXT.get(effective_mime, ".pdf" if is_pdf else ".jpg")
+                orig_name = f"WhatsApp_{'Doc' if is_pdf else 'Photo'}_{uuid.uuid4().hex[:4]}{guess_ext}"
+
             if effective_mime == "application/pdf" or orig_name.lower().endswith(".pdf"):
                 pdf_bytes = raw_bytes
             else:
                 pdf_bytes = image_stream_to_pdf(BytesIO(raw_bytes)).read()
 
-            item_pages = len(PdfReader(BytesIO(pdf_bytes)).pages)
-            if item_pages < 1 or item_pages > MAX_PAGES:
-                wa_send_text(
-                    from_phone,
-                    f"⚠️ That file has {item_pages} pages, but the limit is 1 to {MAX_PAGES} pages per job.",
-                    preview_url=False
-                )
-                return
-
-            phone_lock = _get_wa_phone_lock(from_phone)
-            with phone_lock:
-                draft = _find_active_wa_draft_job(from_phone)
-                if draft and (int(draft["pages"]) + item_pages <= MAX_PAGES):
-                    job_id = draft["id"]
-                    if not orig_name:
-                        guess_ext = _WA_MIME_TO_EXT.get(effective_mime, ".pdf" if is_pdf else ".jpg")
-                        orig_name = f"WhatsApp_{'Doc' if is_pdf else 'Photo'}_{uuid.uuid4().hex[:4]}{guess_ext}"
-
-                    items = _load_job_items(draft)
-                    if len(items) == 1 and items[0]["id"] == "__legacy__":
-                        legacy_path = _ensure_item_pdf_local(job_id, "__legacy__")
-                        if legacy_path:
-                            with open(legacy_path, "rb") as lf:
-                                items = [_save_item_pdf_bytes(job_id, items[0]["filename"], lf.read(), source="whatsapp")]
-
-                    new_item = _save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source="whatsapp")
-                    _rebuild_job_from_items(job_id, items + [new_item])
-                    print(f"[WHATSAPP CART] Appended {orig_name} ({item_pages}p) to job {job_id} for {from_phone}")
-                else:
-                    job_id = uuid.uuid4().hex[:10]
-                    stored = f"{job_id}.pdf"
-                    path = os.path.join(UPLOADS, stored)
-                    if not orig_name:
-                        guess_ext = _WA_MIME_TO_EXT.get(effective_mime, ".pdf" if is_pdf else ".jpg")
-                        orig_name = f"WhatsApp_{'Doc' if is_pdf else 'Photo'}_{job_id[:4]}{guess_ext}"
-
-                    new_item = _save_item_pdf_bytes(job_id, orig_name, pdf_bytes, source="whatsapp")
-                    with open(path, "wb") as f:
-                        f.write(pdf_bytes)
-                    display_name, total_pages, notes = _summarize_items([new_item], wa_phone=from_phone)
-                    if contact_name:
-                        notes = f"{notes} · {contact_name}" if notes else f"Via WhatsApp · {contact_name}"
-                    finalize_print_job(
-                        job_id, display_name, stored, path, total_pages,
-                        copies=1, color="bw", duplex=0, notes=notes, wa_phone=from_phone, items=[new_item]
-                    )
-                    print(f"[WHATSAPP CART] Created new job {job_id} ({orig_name}, {item_pages}p) for {from_phone}")
-
-            _schedule_wa_cart_reply(from_phone, job_id, base_url, delay_sec=2.8)
+            _ingest_chat_pdf_bytes(from_phone, orig_name, pdf_bytes, contact_name, base_url)
         except (OSError, UnidentifiedImageError, ValueError, TypeError) as e:
             print(f"[WHATSAPP BOT FILE ERROR] {e}")
             wa_send_text(
@@ -6600,6 +6842,150 @@ def _process_whatsapp_message(msg, contact_name, base_url):
                 "⚠️ Something went wrong processing your file. Please try again or upload directly at " + base_url,
                 preview_url=False
             )
+
+
+def _process_telegram_message(msg, base_url):
+    """Background worker that batches Telegram PDFs/photos into a user's cart and sends link."""
+    chat = msg.get("chat") or {}
+    chat_id = str(chat.get("id") or "").strip()
+    if not chat_id:
+        return
+    channel_id = f"tg:{chat_id}"
+    sender = msg.get("from") or {}
+    contact_name = " ".join(p for p in [sender.get("first_name"), sender.get("last_name")] if p).strip() or sender.get("username", "")
+
+    with app.app_context():
+        if "text" in msg:
+            _handle_chat_text(channel_id, msg.get("text", ""), base_url)
+            return
+
+        if "document" in msg:
+            doc = msg["document"] or {}
+            file_id = doc.get("file_id")
+            if not file_id:
+                return
+            file_size = int(doc.get("file_size") or 0)
+            if file_size > 20 * 1024 * 1024:
+                tg_send_text(chat_id, f"⚠️ Telegram bots support files up to 20 MB. Please upload larger files directly here: {base_url}")
+                return
+            orig_name = os.path.basename(doc.get("file_name") or "")
+            mime = (doc.get("mime_type") or "").split(";")[0].strip().lower()
+            ext = os.path.splitext(orig_name.lower())[1] if orig_name else _WA_MIME_TO_EXT.get(mime, "")
+            is_pdf = (mime == "application/pdf") or (ext == ".pdf")
+            is_image = mime.startswith("image/") or (ext in IMAGE_EXTENSIONS)
+            if not (is_pdf or is_image):
+                tg_send_text(
+                    chat_id,
+                    f"⚠️ Unsupported file format ({html_lib.escape(orig_name or mime or 'unknown')}). Please send a <b>PDF</b> or <b>image (JPG/PNG/HEIC)</b>."
+                )
+                return
+            try:
+                raw_bytes, tg_path = _tg_download_file(file_id)
+                if not orig_name:
+                    guess_ext = os.path.splitext(tg_path.lower())[1] or _WA_MIME_TO_EXT.get(mime, ".pdf" if is_pdf else ".jpg")
+                    orig_name = f"Telegram_{'Doc' if is_pdf else 'Photo'}_{uuid.uuid4().hex[:4]}{guess_ext}"
+                pdf_bytes = raw_bytes if is_pdf else image_stream_to_pdf(BytesIO(raw_bytes)).read()
+                _ingest_chat_pdf_bytes(channel_id, orig_name, pdf_bytes, contact_name, base_url)
+            except (OSError, UnidentifiedImageError, ValueError, TypeError) as e:
+                print(f"[TELEGRAM BOT FILE ERROR] {e}")
+                tg_send_text(chat_id, "⚠️ Couldn't read that file as a valid PDF or image. Please try sending it again.")
+            except Exception as e:
+                print(f"[TELEGRAM BOT ERROR] {e}")
+                tg_send_text(chat_id, f"⚠️ Something went wrong processing your file. Please try again or upload at {base_url}")
+            return
+
+        if "photo" in msg and isinstance(msg["photo"], list) and len(msg["photo"]) > 0:
+            best = msg["photo"][-1]
+            file_id = best.get("file_id")
+            if not file_id:
+                return
+            try:
+                raw_bytes, tg_path = _tg_download_file(file_id)
+                ext = os.path.splitext(tg_path.lower())[1] or ".jpg"
+                orig_name = f"Telegram_Photo_{uuid.uuid4().hex[:4]}{ext}"
+                pdf_bytes = image_stream_to_pdf(BytesIO(raw_bytes)).read()
+                _ingest_chat_pdf_bytes(channel_id, orig_name, pdf_bytes, contact_name, base_url)
+            except (OSError, UnidentifiedImageError, ValueError, TypeError) as e:
+                print(f"[TELEGRAM PHOTO ERROR] {e}")
+                tg_send_text(chat_id, "⚠️ Couldn't read that photo. Please try sending it again.")
+            except Exception as e:
+                print(f"[TELEGRAM BOT ERROR] {e}")
+                tg_send_text(chat_id, f"⚠️ Something went wrong processing your photo. Please upload at {base_url}")
+            return
+
+        tg_send_text(chat_id, "⚠️ Only <b>PDF documents</b> and <b>photos</b> can be printed. Please send or forward a PDF or photo.")
+
+
+def _ensure_telegram_webhook(base_url):
+    if not TELEGRAM_BOT_TOKEN:
+        return False, "TELEGRAM_BOT_TOKEN not configured"
+    target_url = f"{base_url.rstrip('/')}/api/telegram/webhook"
+    ok_info, info = _tg_api_call("getWebhookInfo")
+    if ok_info and isinstance(info, dict):
+        cur_url = (info.get("result") or {}).get("url", "")
+        if cur_url == target_url:
+            return True, info
+    payload = {
+        "url": target_url,
+        "allowed_updates": ["message", "edited_message"]
+    }
+    if TELEGRAM_WEBHOOK_SECRET:
+        payload["secret_token"] = TELEGRAM_WEBHOOK_SECRET
+    return _tg_api_call("setWebhook", payload)
+
+
+def _auto_register_telegram_webhook():
+    time.sleep(4)
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "https://printer-of-a-s.onrender.com").rstrip("/")
+    ok, res = _ensure_telegram_webhook(render_url)
+    print(f"[TELEGRAM WEBHOOK AUTO-SETUP] ok={ok} target={render_url}/api/telegram/webhook res={res}")
+
+
+if TELEGRAM_BOT_TOKEN and (os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL")):
+    threading.Thread(target=_auto_register_telegram_webhook, daemon=True, name="TelegramWebhookSetup").start()
+
+
+@app.get("/api/telegram/setup")
+def telegram_setup():
+    """Manually registers or checks the Telegram webhook URL."""
+    require_pi()
+    ok, res = _ensure_telegram_webhook(get_public_base_url())
+    return jsonify(ok=ok, telegram=res), (200 if ok else 500)
+
+
+@app.route("/api/telegram/webhook", methods=["GET", "POST"])
+def telegram_webhook():
+    """Telegram Bot API webhook endpoint."""
+    if request.method == "GET":
+        return jsonify(
+            ok=True,
+            service="telegram-print-bot",
+            configured=bool(TELEGRAM_BOT_TOKEN),
+            bot_username=TELEGRAM_BOT_USERNAME
+        ), 200
+
+    if TELEGRAM_WEBHOOK_SECRET:
+        hdr_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if hdr_secret and not hmac.compare_digest(hdr_secret, TELEGRAM_WEBHOOK_SECRET):
+            print("[TELEGRAM WARN] Invalid X-Telegram-Bot-Api-Secret-Token")
+            return jsonify(ok=False, error="Invalid secret"), 403
+
+    update = request.get_json(silent=True) or {}
+    upd_id = update.get("update_id")
+    if upd_id is not None and not _wa_mark_seen(f"tg_{upd_id}"):
+        return jsonify(ok=True), 200
+
+    msg = update.get("message") or update.get("edited_message")
+    if msg and isinstance(msg, dict):
+        base_url = get_public_base_url()
+        threading.Thread(
+            target=_process_telegram_message,
+            args=(msg, base_url),
+            daemon=True,
+            name=f"TGJob-{upd_id}"
+        ).start()
+
+    return jsonify(ok=True), 200
 
 
 @app.route("/api/whatsapp/webhook", methods=["GET", "POST"])
