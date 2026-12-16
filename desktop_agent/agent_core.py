@@ -97,19 +97,22 @@ class PrintAgentController:
 
     def _resolve_target_printer(self, job, override_printer=None):
         cfg = self.store.get_settings()
-        if cfg.get("mode") == "sim" and not override_printer:
-            return "", True
         if override_printer:
             return override_printer, False
-        if (job.get("color") or "bw") == "color" and cfg.get("color_printer"):
-            return cfg["color_printer"], False
-        if cfg.get("bw_printer"):
-            return cfg["bw_printer"], False
+        if cfg.get("mode") == "sim":
+            return "", True
+        if not cfg.get("setup_completed"):
+            return None, False
         printers = spooler_win.list_printers()
+        installed_names = {p["name"] for p in printers}
+        if (job.get("color") or "bw") == "color" and cfg.get("color_printer") in installed_names:
+            return cfg["color_printer"], False
+        if cfg.get("bw_printer") in installed_names:
+            return cfg["bw_printer"], False
         default_p = next((p["name"] for p in printers if p.get("is_default")), "")
         if not default_p and printers:
             default_p = printers[0]["name"]
-        return default_p, (not bool(default_p))
+        return (default_p or None), False
 
     def _sync_once(self):
         data = self._api_json("/api/kiosk/queue")
@@ -158,8 +161,12 @@ class PrintAgentController:
                 cfg = self.store.get_settings()
                 printers = spooler_win.list_printers()
                 p_name = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
-                if cfg.get("mode") == "sim" or not p_name:
+                if cfg.get("mode") == "sim":
                     p_state, p_detail = "sim", "Virtual Simulator Active"
+                elif not cfg.get("setup_completed"):
+                    p_state, p_detail = "setup_required", "Printer setup pending — Auto-Print paused"
+                elif not p_name:
+                    p_state, p_detail = "offline", "No printer connected"
                 else:
                     p_state, p_detail = spooler_win.get_printer_health(p_name)
 
@@ -186,11 +193,17 @@ class PrintAgentController:
     def _print_loop(self):
         while not self._stop_event.is_set():
             cfg = self.store.get_settings()
-            if cfg.get("auto_print") and not self.auto_paused_reason and not self.fault_job:
+            if cfg.get("auto_print") and cfg.get("setup_completed") and not self.auto_paused_reason and not self.fault_job:
                 cached = self.store.get_active_cached_jobs()
                 first_queued = next((c for c in cached if c["status"] == "queued"), None)
                 if first_queued:
                     try:
+                        # Verify a valid target exists BEFORE claiming from cloud!
+                        tp, _ = self._resolve_target_printer(first_queued)
+                        if tp is None:
+                            self.auto_paused_reason = "No physical printer configured/connected. Open Settings to select a printer."
+                            self._stop_event.wait(2.5)
+                            continue
                         claimed = self._api_json(f"/api/job/{first_queued['id']}/claim", method="POST")
                         if claimed and claimed.get("job"):
                             self._execute_job(claimed["job"], queue_no=1)
@@ -221,6 +234,13 @@ class PrintAgentController:
             )
 
             target_printer, is_sim = self._resolve_target_printer(job, override_printer=override_printer)
+            if target_printer is None and not is_sim:
+                msg = "No physical printer selected or connected. Open Settings to pick a printer or enable Virtual Simulator."
+                self.store.mark_job_fault(job_id, "offline", msg, 0)
+                self.fault_job = self.store.get_cached_job(job_id)
+                self.auto_paused_reason = msg
+                self.add_log(msg, "ERROR")
+                return
             printer_label = "Virtual Simulator" if is_sim else target_printer
 
             self.active_job_ui = {
@@ -339,6 +359,9 @@ class PrintAgentController:
                 diag_path = os.path.join(self.store.cache_dir, "diagnostic_test.pdf")
                 self._download_pdf("/api/kiosk/diagnostic-pdf", diag_path)
                 target_printer, is_sim = self._resolve_target_printer({"color": "color"}, override_printer=override_printer)
+                if target_printer is None and not is_sim:
+                    self.add_log("Cannot run hardware test print: no printer selected in Settings (or switch Mode to Virtual Simulator).", "WARN")
+                    return
                 label = "Virtual Simulator" if is_sim else target_printer
                 self.add_log(f"Running diagnostic print on {label}...", "INFO")
                 res = spooler_win.print_pdf_with_monitor(diag_path, "DIAG", printer_name=target_printer, is_sim=is_sim)
@@ -369,8 +392,12 @@ class PrintAgentController:
 
         printers = spooler_win.list_printers()
         bw_p = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
-        if cfg.get("mode") == "sim" or not bw_p:
-            health_state, health_detail = "sim", "Virtual Simulator (No physical printer needed)"
+        if cfg.get("mode") == "sim":
+            health_state, health_detail = "sim", "Virtual Simulator (Test mode)"
+        elif not cfg.get("setup_completed"):
+            health_state, health_detail = "setup_required", "Configure your printer in Settings before enabling Auto-Print"
+        elif not bw_p:
+            health_state, health_detail = "offline", "No physical printer detected — connect USB/Wi-Fi printer or use Simulator"
         else:
             health_state, health_detail = spooler_win.get_printer_health(bw_p)
 

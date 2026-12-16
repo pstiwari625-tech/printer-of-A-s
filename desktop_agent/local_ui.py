@@ -146,6 +146,20 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
     </section>
 
+    <!-- First-Time Printer Setup Banner -->
+    <section id="setup-banner" style="display: none; margin-bottom: 18px; padding: 16px 20px; border-radius: 16px; background: rgba(56,189,248,0.12); border: 2px solid rgba(56,189,248,0.45);">
+      <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;">
+        <div>
+          <h2 style="font-size:17px; color:#7DD3FC; margin-bottom:4px;">⚙️ Printer Setup Required First</h2>
+          <p style="font-size:13px; color:#E2E8F0;">Auto-Print is safely PAUSED until you select your shop printer (or switch to Virtual Simulator for testing).</p>
+        </div>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <button class="btn btn-green" onclick="openSettings()">Configure Printer ⚙</button>
+          <button class="btn btn-blue" onclick="enableSimulatorQuick()">Use Virtual Simulator</button>
+        </div>
+      </div>
+    </section>
+
     <!-- Jam / Failure Recovery Box -->
     <section class="fault-banner" id="fault-banner">
       <h2 id="fault-title">⚠️ Print Interrupted / Paper Jam</h2>
@@ -293,9 +307,13 @@ DASHBOARD_HTML = r"""<!doctype html>
         : `Offline / Reconnecting: ${st.last_sync_error || 'Check internet'}`;
 
       const autoBtn = document.getElementById('btn-autoprint');
-      const isAuto = !!st.settings.auto_print && !st.auto_paused_reason;
-      autoBtn.textContent = isAuto ? 'Auto-Print: ON' : 'Auto-Print: PAUSED';
+      const setupDone = !!st.settings.setup_completed;
+      const isAuto = setupDone && !!st.settings.auto_print && !st.auto_paused_reason;
+      autoBtn.textContent = !setupDone ? 'Auto-Print: SETUP NEEDED' : (isAuto ? 'Auto-Print: ON' : 'Auto-Print: PAUSED');
       autoBtn.className = isAuto ? 'btn btn-green' : 'btn btn-warn';
+
+      const sb = document.getElementById('setup-banner');
+      if (sb) sb.style.display = setupDone ? 'none' : 'block';
 
       // Fault Banner
       const fb = document.getElementById('fault-banner');
@@ -401,8 +419,16 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     async function toggleAutoPrint() {
       if (!latestState) return;
+      if (!latestState.settings.setup_completed) {
+        openSettings();
+        return;
+      }
       const next = !(latestState.settings.auto_print && !latestState.auto_paused_reason);
       await api('/api/settings', {auto_print: next, clear_pause: true});
+      refreshState();
+    }
+    async function enableSimulatorQuick() {
+      await api('/api/settings', {mode: 'sim', setup_completed: true, auto_print: false, clear_pause: true});
       refreshState();
     }
     async function printNow(id) { await api('/api/print-now', {job_id: id}); refreshState(); }
@@ -445,7 +471,9 @@ DASHBOARD_HTML = r"""<!doctype html>
         mode: document.getElementById('cfg-mode').value,
         bw_printer: document.getElementById('cfg-bw').value,
         color_printer: document.getElementById('cfg-color').value,
-        auto_start: document.getElementById('cfg-autostart').checked
+        auto_start: document.getElementById('cfg-autostart').checked,
+        setup_completed: true,
+        clear_pause: true
       });
       document.getElementById('settings-modal').style.display = 'none';
       refreshState();

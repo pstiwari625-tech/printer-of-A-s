@@ -274,8 +274,13 @@ def supabase_delete_pdf(job_id):
 # ---------- database management ----------
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB)
+        g.db = sqlite3.connect(DB, timeout=15.0)
         g.db.row_factory = sqlite3.Row
+        try:
+            g.db.execute("PRAGMA journal_mode=WAL")
+            g.db.execute("PRAGMA busy_timeout=15000")
+        except Exception:
+            pass
     return g.db
 
 

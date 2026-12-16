@@ -26,7 +26,8 @@ DEFAULT_SETTINGS = {
     "mode": "auto",  # "auto" (physical printer) or "sim" (virtual simulator)
     "bw_printer": "",
     "color_printer": "",
-    "auto_print": True,
+    "auto_print": False,
+    "setup_completed": False,
     "chime_enabled": True,
     "auto_start": False,
 }

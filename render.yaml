@@ -3,7 +3,7 @@ services:
     name: printer-of-as
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app
+    startCommand: gunicorn -w 1 --threads 8 --timeout 120 app:app
     envVars:
       - key: SUPABASE_URL
         sync: false
