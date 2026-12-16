@@ -1,0 +1,27 @@
+name: Build Windows Setup Installer (.exe)
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths: [ 'desktop_agent/**' ]
+permissions:
+  contents: write
+jobs:
+  build-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r desktop_agent/requirements.txt pyinstaller
+          pyinstaller --noconfirm desktop_agent/build_win.spec
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" desktop_agent\installer.iss
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: agent-latest
+          name: Printer of A's — Windows Setup Installer
+          files: dist/PrinterOfAs-Setup.exe
+          make_latest: true
