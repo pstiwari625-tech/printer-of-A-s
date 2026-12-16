@@ -6,6 +6,7 @@ Open: http://localhost:5001
 import os
 import html as html_lib
 import shutil
+import zipfile
 import sqlite3
 import uuid
 import json
@@ -5519,13 +5520,96 @@ def job_status(job_id):
     return jsonify(ok=True)
 
 
+_AGENT_RELEASE_CACHE = {"ts": 0.0, "url": ""}
+
+
+def _resolve_published_exe_url():
+    now = time.time()
+    if now - _AGENT_RELEASE_CACHE["ts"] < 60:
+        return _AGENT_RELEASE_CACHE["url"]
+    candidates = []
+    custom = os.environ.get("AGENT_DOWNLOAD_URL", "").strip()
+    if custom:
+        candidates.append(custom)
+    candidates.extend([
+        "https://github.com/pstiwari625-tech/printer-of-A-s/releases/latest/download/PrinterOfAs-Setup.exe",
+        "https://github.com/pstiwari625-tech/printer-of-A-s/releases/latest/download/PrinterOfAs-Agent.exe",
+    ])
+    found = ""
+    for url in candidates:
+        try:
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "PrinterOfAs/1.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                if 200 <= resp.status < 400:
+                    found = url
+                    break
+        except Exception:
+            continue
+    _AGENT_RELEASE_CACHE["ts"] = now
+    _AGENT_RELEASE_CACHE["url"] = found
+    return found
+
+
+@app.get("/download/windows-agent")
+def download_windows_agent_file():
+    """Serves published PrinterOfAs-Setup.exe directly, or a self-bootstrapping Windows ZIP if no release exists yet."""
+    published = _resolve_published_exe_url()
+    if published:
+        return redirect(published)
+
+    agent_dir = os.path.join(BASE, "desktop_agent")
+    if not os.path.isdir(agent_dir):
+        abort(404)
+
+    install_bat = """@echo off
+title Printer of A's — Windows Agent Installer
+cd /d "%~dp0"
+echo.
+echo ====================================================
+echo   Printer of A's - Windows Print Agent Setup
+echo ====================================================
+echo.
+where python >nul 2>nul
+if errorlevel 1 (
+    echo Installing Python 3.11 automatically...
+    winget install -e --id Python.Python.3.11 --silent --accept-package-agreements --accept-source-agreements
+    set "PATH=%LocalAppData%\\Programs\\Python\\Python311;%LocalAppData%\\Programs\\Python\\Python311\\Scripts;%PATH%"
+)
+if not exist ".agent_venv" (
+    echo Creating app environment...
+    python -m venv .agent_venv
+)
+echo Installing printer drivers and dependencies...
+.agent_venv\\Scripts\\python.exe -m pip install --upgrade pip >nul
+.agent_venv\\Scripts\\pip.exe install -r desktop_agent\\requirements.txt
+echo Creating Desktop shortcut...
+powershell -NoProfile -Command "$s=(New-Object -COM WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\Printer of As Agent.lnk');$s.TargetPath='%~dp0.agent_venv\\Scripts\\pythonw.exe';$s.Arguments='\"%~dp0desktop_agent\\main.py\"';$s.WorkingDirectory='%~dp0';$s.Save()"
+echo.
+echo Setup complete! Launching Printer of A's Agent...
+start "" .agent_venv\\Scripts\\pythonw.exe desktop_agent\\main.py
+"""
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("PrinterOfAs-Agent/Install_and_Start.bat", install_bat)
+        for fname in sorted(os.listdir(agent_dir)):
+            if fname.endswith((".py", ".txt", ".spec", ".bat", ".iss")):
+                fpath = os.path.join(agent_dir, fname)
+                if os.path.isfile(fpath):
+                    zf.write(fpath, f"PrinterOfAs-Agent/desktop_agent/{fname}")
+    buf.seek(0)
+    return send_file(
+        buf,
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name="PrinterOfAs-Windows-Installer.zip"
+    )
+
+
 @app.get("/download-agent")
 def download_agent_page():
     """Shopkeeper download & setup page for Printer of A's Windows PC Print Agent."""
-    exe_url = os.environ.get(
-        "AGENT_DOWNLOAD_URL",
-        "https://github.com/pstiwari625-tech/printer-of-A-s/releases/latest/download/PrinterOfAs-Agent.exe"
-    )
+    published = _resolve_published_exe_url()
+    btn_label = "⬇ Download PrinterOfAs-Setup.exe (Windows 64-bit)" if published else "⬇ Download Windows Print Agent (1-Click Installer)"
     return render_page("""
     <div class="content-page-wrap">
       <a href="/" class="back-nav-link">← Back to Print Kiosk</a>
@@ -5535,8 +5619,8 @@ def download_agent_page():
         <p class="content-sub">Install on any Windows 10/11 shop computer or laptop. Pre-caches cloud jobs locally, auto-prints to any USB/Wi-Fi/LAN printer, detects paper jams live, and counts today's printed pages.</p>
 
         <div style="display: flex; gap: 12px; flex-wrap: wrap; margin: 24px 0;">
-          <a href="{{ exe_url }}" class="btn-submit" style="width: auto; text-decoration: none; padding: 14px 26px;">
-            ⬇ Download PrinterOfAs-Agent.exe (Windows 64-bit)
+          <a href="/download/windows-agent" class="btn-submit" style="width: auto; text-decoration: none; padding: 14px 26px;">
+            {{ btn_label }}
           </a>
           <a href="/kiosk" class="btn-secondary" style="padding: 14px 20px;">Open Web Kiosk Instead</a>
         </div>
@@ -5563,14 +5647,14 @@ def download_agent_page():
         <div class="policy-section" style="margin-top: 28px;">
           <h2>Quick 3-Step Setup</h2>
           <ul>
-            <li><strong>Step 1:</strong> Download and double-click <code>PrinterOfAs-Agent.exe</code> on your shop Windows PC.</li>
+            <li><strong>Step 1:</strong> Click <strong>Download</strong> above — double-click <code>PrinterOfAs-Setup.exe</code> (or extract &amp; double-click <code>Install_and_Start.bat</code>).</li>
             <li><strong>Step 2:</strong> Enter your Server URL (<code>https://printer-of-a-s.onrender.com</code>) and Station Token.</li>
             <li><strong>Step 3:</strong> Pick your B&amp;W &amp; Colour printers (or test in Virtual Simulator) and toggle <strong>Auto-Print ON</strong>.</li>
           </ul>
         </div>
       </div>
     </div>
-    """, exe_url=exe_url)
+    """, btn_label=btn_label)
 
 
 @app.get("/kiosk")
