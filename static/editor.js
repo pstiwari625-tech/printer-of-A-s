@@ -25,7 +25,8 @@
     sourceFilesMeta: [], // [{ file, name, size, isPdf, pages, pdfDoc, imgBitmap, status }]
     editedFile: null,    // File produced after editing/confirming
     editedSummary: '',   // Human summary of edited state
-    pages: [],           // [{ id, sourceIndex, sourcePageNum, origNum, rotation, crop, filter, selected }]
+    masterPages: [],     // Full original page list (preserves upload-card selection)
+    pages: [],           // Active pages visible in the editor
     currentPageIdx: 0,
     zoom: 1.0,
     selectionMode: false,
@@ -94,6 +95,8 @@
     if (state.undoStack.length > 35) state.undoStack.shift();
     state.redoStack = [];
     state.dirty = true;
+    const selOrig = new Set(state.pages.filter(p => p.selected).map(p => p.origNum));
+    state.masterPages.forEach(mp => { mp.selected = selOrig.has(mp.origNum); });
     updateUndoRedoUI();
     updateSaveStatusUI();
   }
@@ -114,6 +117,8 @@
     state.customRangeText = snap.customRangeText;
     state.excludeRangeText = snap.excludeRangeText;
     state.dirty = state.undoStack.length > 0;
+    const selOrig = new Set(state.pages.filter(p => p.selected).map(p => p.origNum));
+    state.masterPages.forEach(mp => { mp.selected = selOrig.has(mp.origNum); });
     updateUndoRedoUI();
     updateSaveStatusUI();
     renderThumbnailStrip(true);
@@ -136,6 +141,8 @@
     state.customRangeText = snap.customRangeText;
     state.excludeRangeText = snap.excludeRangeText;
     state.dirty = true;
+    const selOrig = new Set(state.pages.filter(p => p.selected).map(p => p.origNum));
+    state.masterPages.forEach(mp => { mp.selected = selOrig.has(mp.origNum); });
     updateUndoRedoUI();
     updateSaveStatusUI();
     renderThumbnailStrip(true);
@@ -168,6 +175,8 @@
     const version = ++metadataLoadVersion;
     state.editedFile = null;
     state.editedSummary = '';
+    state.masterPages = [];
+    state.pages = [];
     state.sourceFilesMeta = files.map(f => {
       const lower = f.name.toLowerCase();
       const isPdf = f.type === 'application/pdf' || lower.endsWith('.pdf');
@@ -314,18 +323,14 @@
     }
   }
 
-  // ---------- Open Full-Screen Mobile Document Editor ----------
-  async function openDocumentEditor() {
-    if (!state.sourceFilesMeta.length) return;
+  async function ensureSourcesAndPagesInitialized() {
+    if (!state.sourceFilesMeta.length) return false;
     if (!window.pdfjsLib) {
       alert('PDF viewer library is still loading. Please try again in a moment.');
-      return;
+      return false;
     }
 
-    const dialog = document.getElementById('mde-dialog');
-    if (!dialog) return;
-
-    // Ensure all PDFs are loaded before building virtual page list
+    // Ensure all PDFs and images are loaded before building virtual page list
     for (let i = 0; i < state.sourceFilesMeta.length; i++) {
       const meta = state.sourceFilesMeta[i];
       if (meta.isPdf && !meta.pdfDoc) {
@@ -336,14 +341,49 @@
           meta.status = 'Ready';
         } catch (err) {
           alert(`Could not open ${meta.name} as a PDF.`);
-          return;
+          return false;
         }
       } else if (!meta.isPdf && !meta.imgEl) {
         meta.imgEl = await loadImageElement(meta.file);
       }
     }
 
-    buildInitialPagesFromSources();
+    if (!state.masterPages || state.masterPages.length === 0) {
+      buildInitialPagesFromSources();
+    }
+    return true;
+  }
+
+  function hasPageEditsOrSelection() {
+    if (!state.pages.length) return false;
+    if (state.pages.length !== state.masterPages.length) return true;
+    return state.pages.some((p, idx) =>
+      !p.selected || p.origNum !== idx + 1 || p.rotation !== 0 || p.crop !== null || (p.filter && p.filter !== 'original')
+    );
+  }
+
+  async function openSelectPagesDirectly() {
+    const ok = await ensureSourcesAndPagesInitialized();
+    if (!ok) return;
+    openPagesToPrintPanel('upload');
+  }
+
+  // ---------- Open Full-Screen Mobile Document Editor ----------
+  async function openDocumentEditor() {
+    const dialog = document.getElementById('mde-dialog');
+    if (!dialog) return;
+    const ok = await ensureSourcesAndPagesInitialized();
+    if (!ok) return;
+
+    state.preEditSnapshot = {
+      pages: clonePages(state.pages),
+      masterPages: clonePages(state.masterPages),
+      currentPageIdx: state.currentPageIdx,
+    };
+    state.undoStack = [];
+    state.redoStack = [];
+    state.dirty = false;
+
     state.activeScreen = 'editor';
     switchEditorScreen('editor');
 
@@ -361,6 +401,156 @@
     updateSaveStatusUI();
     renderThumbnailStrip(true);
     renderMainPreview();
+  }
+
+  // ---------- Open Preview & Print Flow ----------
+  async function openPreviewAndPrint() {
+    const dialog = document.getElementById('mde-dialog');
+    if (!dialog) return;
+    const ok = await ensureSourcesAndPagesInitialized();
+    if (!ok) return;
+
+    state.dirty = false;
+    switchEditorScreen('preview');
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+  }
+
+  async function renderSheetPreviewList(containerEl, activePages, options = {}) {
+    if (!containerEl) return;
+    const {
+      cardClass = 'mde-preview-page-card',
+      sheetPixelWidth = 600,
+      showBadge = true,
+      applyPrintColor = true,
+    } = options;
+
+    const s = state.printSettings;
+    const nup = s.pagesPerSheet || 1;
+    const basePaper = PAPER_DIMS[s.paperSize] || PAPER_DIMS.A4;
+    const targetW = s.orientation === 'landscape' ? basePaper.h : basePaper.w;
+    const targetH = s.orientation === 'landscape' ? basePaper.w : basePaper.h;
+
+    const gridMap = {
+      1: [1, 1],
+      2: s.orientation === 'landscape' ? [2, 1] : [1, 2],
+      4: [2, 2],
+      6: s.orientation === 'landscape' ? [3, 2] : [2, 3],
+    };
+    const [cols, rows] = gridMap[nup] || [1, 1];
+    const perSheet = cols * rows;
+    const totalSheets = Math.max(0, Math.ceil(activePages.length / perSheet));
+
+    const sheetW = sheetPixelWidth;
+    const sheetH = Math.round(sheetW * (targetH / targetW));
+    const scaleFactor = sheetW / targetW;
+    const margin = (nup > 1 ? 18 : 12) * scaleFactor;
+    const cellW = (sheetW - margin * (cols + 1)) / cols;
+    const cellH = (sheetH - margin * (rows + 1)) / rows;
+
+    containerEl.innerHTML = '';
+
+    for (let sheetIdx = 0; sheetIdx < totalSheets; sheetIdx++) {
+      const slice = activePages.slice(sheetIdx * perSheet, (sheetIdx + 1) * perSheet);
+      const card = document.createElement('div');
+      card.className = cardClass;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = sheetW;
+      canvas.height = sheetH;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, sheetW, sheetH);
+
+      card.appendChild(canvas);
+      if (showBadge) {
+        const badge = document.createElement('span');
+        badge.className = 'mde-preview-page-badge';
+        badge.textContent = `Sheet ${sheetIdx + 1} of ${totalSheets}`;
+        card.appendChild(badge);
+      }
+      containerEl.appendChild(card);
+
+      const drawSheet = async () => {
+        for (let pos = 0; pos < slice.length; pos++) {
+          const pageObj = slice[pos];
+          const col = pos % cols;
+          const rowFromTop = Math.floor(pos / cols);
+          const cellX = margin + col * (cellW + margin);
+          const cellY = margin + rowFromTop * (cellH + margin);
+
+          try {
+            const pageCanvas = await renderPageToCanvas(pageObj, Math.max(280, Math.round(cellW * 1.4)), {
+              includeCrop: true,
+              includeFilter: true,
+            });
+            const fitScale = Math.min(cellW / Math.max(1, pageCanvas.width), cellH / Math.max(1, pageCanvas.height));
+            const dw = pageCanvas.width * fitScale;
+            const dh = pageCanvas.height * fitScale;
+            const dx = cellX + (cellW - dw) / 2;
+            const dy = cellY + (cellH - dh) / 2;
+            ctx.drawImage(pageCanvas, dx, dy, dw, dh);
+            pageCanvas.width = 0;
+            pageCanvas.height = 0;
+          } catch (err) {
+            console.warn('Sheet preview page render error:', err);
+          }
+        }
+        if (applyPrintColor && s.color === 'bw') {
+          applyCanvasFilter(ctx, sheetW, sheetH, 'grayscale');
+        }
+      };
+
+      if ('IntersectionObserver' in window) {
+        const io = new IntersectionObserver((entries) => {
+          if (entries[0].isIntersecting) {
+            io.disconnect();
+            drawSheet();
+          }
+        }, { root: containerEl, rootMargin: '260px' });
+        io.observe(card);
+      } else {
+        drawSheet();
+      }
+    }
+  }
+
+  function renderPreviewAndPrintScreen() {
+    const activePages = state.pages.filter(p => p.selected);
+    const listEl = document.getElementById('mde-preview-scroll-list');
+    const titleEl = document.getElementById('mde-preview-doc-name');
+    const subEl = document.getElementById('mde-preview-sub');
+    const specPillEl = document.getElementById('mde-preview-spec-pill');
+    const metaEl = document.getElementById('mde-preview-summary-meta');
+    const pagesBadgeEl = document.getElementById('mde-preview-summary-pages');
+    const goSettingsBtn = document.getElementById('mde-btn-go-settings');
+
+    const s = state.printSettings;
+    const perSheet = s.pagesPerSheet || 1;
+    const totalSheets = Math.max(0, Math.ceil(activePages.length / perSheet));
+
+    const docName = state.sourceFilesMeta.length === 1
+      ? state.sourceFilesMeta[0].name
+      : `${state.sourceFilesMeta[0].name} (+${state.sourceFilesMeta.length - 1})`;
+    if (titleEl) titleEl.textContent = `Preview & Print · ${docName}`;
+    const sheetLabel = `${totalSheets} ${totalSheets === 1 ? 'sheet' : 'sheets'}`;
+    const pageLabel = `${activePages.length} ${activePages.length === 1 ? 'page' : 'pages'}`;
+    if (subEl) subEl.textContent = perSheet > 1 ? `${sheetLabel} (${pageLabel})` : `${pageLabel} ready`;
+    if (specPillEl) {
+      specPillEl.textContent = `${s.paperSize} · ${s.orientation === 'landscape' ? 'Landscape' : 'Portrait'} · ${perSheet}/sheet · ${s.color === 'color' ? 'Full Colour' : 'Black & White'}`;
+    }
+    if (metaEl) metaEl.textContent = hasPageEditsOrSelection() ? formatSelectedPagesSummary() : 'Showing actual printed page layout';
+    if (pagesBadgeEl) pagesBadgeEl.textContent = perSheet > 1 ? sheetLabel : pageLabel;
+    if (goSettingsBtn) goSettingsBtn.disabled = activePages.length === 0;
+
+    const targetW = Math.min(720, Math.max(460, ((listEl ? listEl.clientWidth : 375) - 32) * 1.4));
+    renderSheetPreviewList(listEl, activePages, {
+      cardClass: 'mde-preview-page-card',
+      sheetPixelWidth: targetW,
+      showBadge: true,
+      applyPrintColor: true,
+    });
   }
 
   function loadImageElement(file) {
@@ -391,6 +581,7 @@
         });
       }
     });
+    state.masterPages = clonePages(pages);
     state.pages = pages;
     state.currentPageIdx = 0;
     state.zoom = 1.0;
@@ -407,11 +598,13 @@
 
   function switchEditorScreen(screenName) {
     state.activeScreen = screenName;
-    ['editor', 'settings', 'confirm'].forEach(name => {
+    ['editor', 'preview', 'settings', 'confirm'].forEach(name => {
       const el = document.getElementById(`mde-screen-${name}`);
       if (el) el.classList.toggle('is-active', name === screenName);
     });
-    if (screenName === 'settings') {
+    if (screenName === 'preview') {
+      renderPreviewAndPrintScreen();
+    } else if (screenName === 'settings') {
       syncPrintSettingsUI();
     } else if (screenName === 'confirm') {
       renderFinalConfirmation();
@@ -581,12 +774,10 @@
     const total = state.pages.length;
     const label = document.getElementById('mde-selected-count');
     if (label) label.textContent = `${selectedCount} of ${total} selected`;
-    const continueBtn = document.getElementById('mde-btn-continue-settings');
-    if (continueBtn) {
-      continueBtn.disabled = selectedCount === 0;
-      continueBtn.textContent = selectedCount > 0
-        ? `Continue to Print Settings (${selectedCount} ${selectedCount === 1 ? 'page' : 'pages'}) →`
-        : 'Select at least 1 page to print';
+    const doneBtn = document.getElementById('mde-btn-editor-done');
+    if (doneBtn) {
+      doneBtn.disabled = selectedCount === 0;
+      doneBtn.textContent = selectedCount > 0 ? `Done ✓` : 'Select at least 1 page';
     }
   }
 
@@ -1250,13 +1441,16 @@
     return { valid: true, indices, error: '' };
   }
 
-  function openPagesToPrintPanel() {
+  function openPagesToPrintPanel(source = 'editor') {
     const dlg = document.getElementById('mde-pages-dialog');
     if (!dlg) return;
 
+    const panelPages = source === 'upload' ? state.masterPages : state.pages;
     state.pagesPanelDraft = {
+      source,
+      pages: panelPages,
       mode: state.selectionModeType || 'all',
-      selectedFlags: state.pages.map(p => Boolean(p.selected)),
+      selectedFlags: panelPages.map(p => Boolean(p.selected)),
       customRangeText: state.customRangeText || '',
       excludeRangeText: state.excludeRangeText || '',
       error: '',
@@ -1277,13 +1471,14 @@
     d.mode = mode;
     d.error = '';
 
-    const total = state.pages.length;
+    const panelPages = d.pages || state.pages;
+    const total = panelPages.length;
     if (mode === 'all') {
       d.selectedFlags = Array(total).fill(true);
     } else if (mode === 'odd') {
-      d.selectedFlags = state.pages.map((_, idx) => (idx + 1) % 2 === 1);
+      d.selectedFlags = panelPages.map((_, idx) => (idx + 1) % 2 === 1);
     } else if (mode === 'even') {
-      d.selectedFlags = state.pages.map((_, idx) => (idx + 1) % 2 === 0);
+      d.selectedFlags = panelPages.map((_, idx) => (idx + 1) % 2 === 0);
     } else if (mode === 'custom') {
       applyCustomRangeDraft();
     } else if (mode === 'exclude') {
@@ -1294,46 +1489,49 @@
 
   function applyCustomRangeDraft() {
     const d = state.pagesPanelDraft;
+    const panelPages = (d && d.pages) ? d.pages : state.pages;
     const input = document.getElementById('mde-custom-range-input');
     d.customRangeText = input ? input.value : '';
-    const parsed = parsePageRanges(d.customRangeText, state.pages.length);
+    const parsed = parsePageRanges(d.customRangeText, panelPages.length);
     if (!parsed.valid) {
       d.error = parsed.error;
       return false;
     }
     d.error = '';
     const set = new Set(parsed.indices);
-    d.selectedFlags = state.pages.map((_, idx) => set.has(idx));
+    d.selectedFlags = panelPages.map((_, idx) => set.has(idx));
     return true;
   }
 
   function applyExcludeRangeDraft() {
     const d = state.pagesPanelDraft;
+    const panelPages = (d && d.pages) ? d.pages : state.pages;
     const input = document.getElementById('mde-exclude-range-input');
     d.excludeRangeText = input ? input.value : '';
     if (!d.excludeRangeText.trim()) {
       d.error = 'Enter pages to exclude (e.g. 3, 7, 12-14).';
       return false;
     }
-    const parsed = parsePageRanges(d.excludeRangeText, state.pages.length);
+    const parsed = parsePageRanges(d.excludeRangeText, panelPages.length);
     if (!parsed.valid) {
       d.error = parsed.error;
       return false;
     }
     const excluded = new Set(parsed.indices);
-    const remaining = state.pages.length - excluded.size;
+    const remaining = panelPages.length - excluded.size;
     if (remaining <= 0) {
       d.error = 'You cannot exclude every page.';
       return false;
     }
     d.error = '';
-    d.selectedFlags = state.pages.map((_, idx) => !excluded.has(idx));
+    d.selectedFlags = panelPages.map((_, idx) => !excluded.has(idx));
     return true;
   }
 
   function renderPagesPanelUI(rebuildGrid = false) {
     const d = state.pagesPanelDraft;
     if (!d) return;
+    const panelPages = d.pages || state.pages;
 
     document.querySelectorAll('#mde-pages-dialog .mde-mode-btn').forEach(btn => {
       btn.classList.toggle('is-active', btn.dataset.mode === d.mode);
@@ -1350,7 +1548,7 @@
     }
 
     const selCount = d.selectedFlags.filter(Boolean).length;
-    const total = state.pages.length;
+    const total = panelPages.length;
     const summaryEl = document.getElementById('mde-pages-summary');
     const applyBtn = document.getElementById('mde-pages-apply');
     if (summaryEl) summaryEl.textContent = `${selCount} of ${total} pages selected`;
@@ -1364,7 +1562,7 @@
 
     if (rebuildGrid) {
       grid.innerHTML = '';
-      state.pages.forEach((p, idx) => {
+      panelPages.forEach((p, idx) => {
         const card = document.createElement('button');
         card.type = 'button';
         card.className = 'mde-visual-card';
@@ -1409,7 +1607,7 @@
     });
   }
 
-  function applyPagesSelection() {
+  async function applyPagesSelection() {
     const d = state.pagesPanelDraft;
     if (!d) return;
     if (d.mode === 'custom' && !applyCustomRangeDraft()) {
@@ -1421,17 +1619,73 @@
       return;
     }
 
-    pushUndoSnapshot();
     state.selectionModeType = d.mode;
     state.customRangeText = d.customRangeText;
     state.excludeRangeText = d.excludeRangeText;
-    state.pages.forEach((p, idx) => {
-      p.selected = Boolean(d.selectedFlags[idx]);
-    });
 
-    document.getElementById('mde-pages-dialog').close();
-    syncThumbStates();
-    renderMainPreview();
+    const editorDlg = document.getElementById('mde-dialog');
+    if (d.source !== 'upload' && editorDlg && editorDlg.open) {
+      // Selection made inside Edit Document -> keep only selected pages visible
+      pushUndoSnapshot();
+      state.pages = state.pages
+        .filter((_, idx) => Boolean(d.selectedFlags[idx]))
+        .map(p => ({ ...p, selected: true }));
+      const selectedOrigSet = new Set(state.pages.map(p => p.origNum));
+      state.masterPages.forEach(mp => {
+        mp.selected = selectedOrigSet.has(mp.origNum);
+      });
+      state.currentPageIdx = 0;
+      document.getElementById('mde-pages-dialog').close();
+      renderThumbnailStrip(true);
+      renderMainPreview();
+      return;
+    }
+
+    // Opened directly from the Upload Card ("Select Pages")
+    state.masterPages.forEach((mp, idx) => {
+      mp.selected = Boolean(d.selectedFlags[idx]);
+    });
+    const existingByOrig = new Map(state.pages.map(p => [p.origNum, p]));
+    state.pages = state.masterPages
+      .filter(mp => mp.selected)
+      .map(mp => {
+        const prev = existingByOrig.get(mp.origNum);
+        return prev
+          ? { ...prev, selected: true }
+          : { ...mp, crop: mp.crop ? { ...mp.crop } : null, selected: true };
+      });
+    state.currentPageIdx = 0;
+    state.undoStack = [];
+    state.redoStack = [];
+
+    const applyBtn = document.getElementById('mde-pages-apply');
+    const prevBtnText = applyBtn ? applyBtn.textContent : '';
+    if (applyBtn) {
+      applyBtn.disabled = true;
+      applyBtn.textContent = 'Applying Selection...';
+    }
+    try {
+      if (hasPageEditsOrSelection()) {
+        const editedPdf = await buildEditedPdfFile();
+        state.editedFile = editedPdf;
+        state.editedSummary = `${formatSelectedPagesSummary()} · Selected`;
+      } else {
+        state.editedFile = null;
+        state.editedSummary = '';
+      }
+      state.dirty = false;
+      updateUndoRedoUI();
+      updateSaveStatusUI();
+      renderUploadCard();
+      document.getElementById('mde-pages-dialog').close();
+    } catch (err) {
+      alert('Could not apply page selection: ' + err.message);
+    } finally {
+      if (applyBtn) {
+        applyBtn.disabled = false;
+        applyBtn.textContent = prevBtnText;
+      }
+    }
   }
 
   // ---------- Print Settings & Pricing Integration ----------
@@ -1471,12 +1725,13 @@
   }
 
   function formatSelectedPagesSummary() {
-    const nums = [];
-    state.pages.forEach((p, idx) => {
-      if (p.selected) nums.push(idx + 1);
-    });
-    if (nums.length === state.pages.length) return `All ${nums.length} pages`;
-    if (nums.length === 0) return 'None';
+    const selectedPages = state.pages.filter(p => p.selected);
+    const totalOrig = state.masterPages.length || state.pages.length;
+    if (selectedPages.length === totalOrig && state.pages.every((p, idx) => p.origNum === idx + 1)) {
+      return `All ${totalOrig} pages`;
+    }
+    if (selectedPages.length === 0) return 'None';
+    const nums = selectedPages.map(p => p.origNum);
     const ranges = [];
     let start = nums[0], prev = nums[0];
     for (let i = 1; i < nums.length; i++) {
@@ -1493,10 +1748,25 @@
 
   function renderFinalConfirmation() {
     const s = state.printSettings;
+    const activePages = state.pages.filter(p => p.selected);
     const { pricing, selectedCount, effectiveSheets, total } = computePrintTotals();
     const docName = state.sourceFilesMeta.length === 1
       ? state.sourceFilesMeta[0].name
       : `${state.sourceFilesMeta[0].name} (+${state.sourceFilesMeta.length - 1} more)`;
+
+    const stripEl = document.getElementById('mde-confirm-sheets-strip');
+    const sheetsLabelEl = document.getElementById('mde-confirm-sheets-label');
+    if (sheetsLabelEl) {
+      sheetsLabelEl.textContent = `${effectiveSheets} ${effectiveSheets === 1 ? 'sheet' : 'sheets'} · ${s.paperSize} ${s.orientation === 'landscape' ? 'Landscape' : 'Portrait'}`;
+    }
+    if (stripEl) {
+      renderSheetPreviewList(stripEl, activePages, {
+        cardClass: 'mde-confirm-sheet-card',
+        sheetPixelWidth: 300,
+        showBadge: true,
+        applyPrintColor: true,
+      });
+    }
 
     const tableBody = document.getElementById('mde-confirm-summary-body');
     if (tableBody) {
@@ -1699,20 +1969,35 @@
 
   // ---------- Save Edits / Confirm Order Integration ----------
   async function saveEditsToUploadCard() {
-    const btn = document.getElementById('mde-btn-save-back');
-    if (btn) btn.disabled = true;
+    const btn = document.getElementById('mde-btn-editor-done');
+    const prevText = btn ? btn.textContent : 'Done ✓';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Saving Edits...';
+    }
     try {
-      const editedPdf = await buildEditedPdfFile();
-      state.editedFile = editedPdf;
-      state.editedSummary = `${formatSelectedPagesSummary()} · Edited`;
+      // Keep only active selected pages in editor state
+      state.pages = state.pages.filter(p => p.selected).map(p => ({ ...p, selected: true }));
+      if (hasPageEditsOrSelection()) {
+        const editedPdf = await buildEditedPdfFile();
+        state.editedFile = editedPdf;
+        state.editedSummary = `${formatSelectedPagesSummary()} · Edited`;
+      } else {
+        state.editedFile = null;
+        state.editedSummary = '';
+      }
       state.dirty = false;
+      state.preEditSnapshot = null;
       updateSaveStatusUI();
       renderUploadCard();
       document.getElementById('mde-dialog').close();
     } catch (err) {
       alert('Failed to save edited PDF: ' + err.message);
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
     }
   }
 
@@ -1843,10 +2128,16 @@
 
     // Handle Esc / native back-gesture when unsaved edits exist
     dlg.addEventListener('cancel', async (e) => {
-      if (state.dirty) {
+      if (state.activeScreen === 'editor' && state.dirty) {
         e.preventDefault();
         const leave = await showConfirm('Discard Unsaved Edits?', 'You have unsaved edits in your document. Leave without saving?', 'Discard', true);
         if (leave) {
+          if (state.preEditSnapshot) {
+            state.pages = state.preEditSnapshot.pages;
+            state.masterPages = state.preEditSnapshot.masterPages;
+            state.currentPageIdx = state.preEditSnapshot.currentPageIdx;
+            state.preEditSnapshot = null;
+          }
           state.dirty = false;
           dlg.close();
         }
@@ -1855,17 +2146,16 @@
 
     // Top bar Back
     document.getElementById('mde-btn-back')?.addEventListener('click', async () => {
-      if (state.activeScreen === 'settings') {
-        switchEditorScreen('editor');
-        return;
-      }
-      if (state.activeScreen === 'confirm') {
-        switchEditorScreen('settings');
-        return;
-      }
       if (state.dirty) {
         const leave = await showConfirm('Discard Unsaved Edits?', 'Leave the editor without saving changes to your document?', 'Discard', true);
         if (!leave) return;
+        if (state.preEditSnapshot) {
+          state.pages = state.preEditSnapshot.pages;
+          state.masterPages = state.preEditSnapshot.masterPages;
+          state.currentPageIdx = state.preEditSnapshot.currentPageIdx;
+          state.preEditSnapshot = null;
+        }
+        state.dirty = false;
       }
       dlg.close();
     });
@@ -1895,7 +2185,7 @@
       state.selectionMode = !state.selectionMode;
       updateSelectionModeBtnUI();
     });
-    document.getElementById('mde-btn-pages-to-print')?.addEventListener('click', openPagesToPrintPanel);
+    document.getElementById('mde-btn-pages-to-print')?.addEventListener('click', () => openPagesToPrintPanel('editor'));
 
     // Primary 4 Bottom Toolbar tools
     document.getElementById('mde-tool-crop')?.addEventListener('click', openCropTool);
@@ -1903,10 +2193,12 @@
     document.getElementById('mde-tool-rotate')?.addEventListener('click', openRotateSheet);
     document.getElementById('mde-tool-more')?.addEventListener('click', openMoreSheet);
 
-    // Continue to Print Settings
-    document.getElementById('mde-btn-continue-settings')?.addEventListener('click', () => {
-      switchEditorScreen('settings');
-    });
+    // Done inside Edit Document -> Save & return to Upload Card
+    document.getElementById('mde-btn-editor-done')?.addEventListener('click', saveEditsToUploadCard);
+
+    // Preview & Print navigation
+    document.getElementById('mde-btn-preview-back')?.addEventListener('click', () => dlg.close());
+    document.getElementById('mde-btn-go-settings')?.addEventListener('click', () => switchEditorScreen('settings'));
 
     // Crop controls
     setupCropInteractions();
@@ -1984,9 +2276,10 @@
     });
     document.getElementById('mde-pages-clear')?.addEventListener('click', () => {
       if (!state.pagesPanelDraft) return;
+      const panelPages = state.pagesPanelDraft.pages || state.pages;
       state.pagesPanelDraft.mode = 'visual';
       state.pagesPanelDraft.error = '';
-      state.pagesPanelDraft.selectedFlags = state.pages.map(() => false);
+      state.pagesPanelDraft.selectedFlags = panelPages.map(() => false);
       renderPagesPanelUI(false);
     });
     document.getElementById('mde-pages-invert')?.addEventListener('click', () => {
@@ -2016,7 +2309,7 @@
       state.printSettings.copies = Math.min(20, state.printSettings.copies + 1);
       syncPrintSettingsUI();
     });
-    document.getElementById('mde-btn-settings-back')?.addEventListener('click', () => switchEditorScreen('editor'));
+    document.getElementById('mde-btn-settings-back')?.addEventListener('click', () => switchEditorScreen('preview'));
     document.getElementById('mde-btn-preview-confirm')?.addEventListener('click', () => switchEditorScreen('confirm'));
 
     // Final Confirmation screen controls
@@ -2031,6 +2324,8 @@
   window.MDE = {
     inspectSelectedFiles,
     openDocumentEditor,
+    openSelectPagesDirectly,
+    openPreviewAndPrint,
     getEditedFile: () => state.editedFile,
     getPrintSettings: () => ({ ...state.printSettings }),
     clearEditedFile: () => { state.editedFile = null; state.editedSummary = ''; },

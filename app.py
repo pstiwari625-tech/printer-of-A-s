@@ -436,7 +436,7 @@ PAGE_TEMPLATE = """<!doctype html>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/editor.css?v=1">
+  <link rel="stylesheet" href="/static/editor.css?v=4">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
@@ -1345,6 +1345,7 @@ PAGE_TEMPLATE = """<!doctype html>
     }
 
     .pdf-page-card {
+      flex: 0 0 auto;
       background: #FFFFFF;
       border-radius: 3px;
       box-shadow: 0 6px 24px rgba(0, 0, 0, 0.7);
@@ -2268,7 +2269,7 @@ PAGE_TEMPLATE = """<!doctype html>
       }
     }
   </script>
-  <script defer src="/static/editor.js?v=1"></script>
+  <script defer src="/static/editor.js?v=6"></script>
 </body>
 </html>
 """
@@ -2361,13 +2362,17 @@ def index():
             <div class="mde-doc-header" id="mde-upload-doc-header"></div>
             <div class="file-list-scroll" id="file-list-container"></div>
             <div class="mde-upload-primary-actions">
-              <button type="button" class="btn-preview-prominent btn-preview-card" onclick="previewCurrentChosenFiles(event)">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-                Preview Document
+              <button type="button" class="btn-select-pages" onclick="window.MDE && window.MDE.openSelectPagesDirectly()">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><path d="M14 17h7"></path><path d="M17.5 14v6"></path></svg>
+                Select Pages
               </button>
               <button type="button" class="btn-edit-doc" onclick="window.MDE && window.MDE.openDocumentEditor()">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
                 Edit Document
+              </button>
+              <button type="button" class="btn-preview-prominent btn-preview-card" onclick="window.MDE ? window.MDE.openPreviewAndPrint() : previewCurrentChosenFiles(event)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                Preview &amp; Print
               </button>
             </div>
             <div class="file-card-footer" style="margin-top: 12px;">
@@ -2921,14 +2926,41 @@ def index():
               <span>More</span>
             </button>
           </div>
-          <button type="button" id="mde-btn-continue-settings" class="mde-primary-cta">Continue to Print Settings →</button>
+          <button type="button" id="mde-btn-editor-done" class="mde-primary-cta">Done ✓</button>
         </div>
       </div>
 
-      <!-- SCREEN 2: Mobile Print Settings -->
+      <!-- SCREEN 2: Preview & Print (Scrollable Document Preview) -->
+      <div id="mde-screen-preview" class="mde-screen">
+        <header class="mde-topbar">
+          <button type="button" id="mde-btn-preview-back" class="mde-icon-btn" aria-label="Back to Upload">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          </button>
+          <div class="mde-title-wrap">
+            <div id="mde-preview-doc-name" class="mde-doc-name">Preview &amp; Print</div>
+            <div id="mde-preview-sub" class="mde-save-status">0 sheets</div>
+          </div>
+        </header>
+
+        <div class="mde-preview-spec-bar">
+          <span id="mde-preview-spec-pill" class="mde-preview-spec-pill">A4 · Portrait · 1/sheet · B&amp;W</span>
+        </div>
+
+        <div id="mde-preview-scroll-list" class="mde-preview-scroll-list"></div>
+
+        <div class="mde-sticky-summary">
+          <div class="mde-summary-row">
+            <span id="mde-preview-summary-meta" class="mde-summary-meta">Ready to configure print settings</span>
+            <span id="mde-preview-summary-pages" class="mde-summary-meta" style="color:var(--accent); font-weight:700;">0 pages</span>
+          </div>
+          <button type="button" id="mde-btn-go-settings" class="mde-primary-cta">Continue to Print Settings →</button>
+        </div>
+      </div>
+
+      <!-- SCREEN 3: Mobile Print Settings -->
       <div id="mde-screen-settings" class="mde-screen">
         <header class="mde-topbar">
-          <button type="button" id="mde-btn-settings-back" class="mde-icon-btn" aria-label="Back to Editor">
+          <button type="button" id="mde-btn-settings-back" class="mde-icon-btn" aria-label="Back to Preview">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
           <div class="mde-title-wrap">
@@ -3021,6 +3053,10 @@ def index():
         </header>
 
         <div class="mde-settings-scroll">
+          <div class="mde-setting-card">
+            <div class="mde-setting-label"><span>Actual Print Sheet Preview</span><span id="mde-confirm-sheets-label"></span></div>
+            <div id="mde-confirm-sheets-strip" class="mde-confirm-sheets-strip"></div>
+          </div>
           <div class="mde-setting-card">
             <table class="mde-confirm-table">
               <tbody id="mde-confirm-summary-body"></tbody>
