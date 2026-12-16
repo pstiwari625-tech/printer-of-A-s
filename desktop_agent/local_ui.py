@@ -4,6 +4,9 @@ import os
 import sys
 import json
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import unquote
+
+from desktop_agent import spooler_win
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en">
@@ -80,12 +83,30 @@ DASHBOARD_HTML = r"""<!doctype html>
     .input-sm { background: #0D0D11; border: 1px solid var(--border); color: #FFFFFF; padding: 7px 10px; border-radius: 8px; width: 70px; font-weight: 700; }
     .select-sm { background: #0D0D11; border: 1px solid var(--border); color: #FFFFFF; padding: 8px 10px; border-radius: 8px; font-size: 13px; }
 
-    /* Tables */
-    .bottom-grid { display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; }
+    /* Tables & Preview */
+    .bottom-grid { display: grid; grid-template-columns: 1.05fr 1.15fr; gap: 16px; align-items: start; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th { text-align: left; color: var(--muted); font-size: 11.5px; text-transform: uppercase; padding: 8px 10px; border-bottom: 1px solid var(--border); }
     td { padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: middle; }
-    .log-box { font-family: Consolas, monospace; font-size: 12px; max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+    .tab-bar { display: flex; gap: 8px; align-items: center; }
+    .tab-btn {
+      border: 1px solid var(--border); background: #101016; color: var(--muted);
+      padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .tab-btn.active { background: rgba(56,189,248,0.16); color: #7DD3FC; border-color: rgba(56,189,248,0.45); }
+    .preview-meta {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      margin-bottom: 10px; padding: 8px 12px; border-radius: 10px; background: #101016; border: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    .preview-scroll {
+      height: 580px; overflow-y: auto; background: #09090D; border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .preview-page-card { display: flex; flex-direction: column; gap: 6px; }
+    .preview-page-label { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+    .preview-page-img { width: 100%; height: auto; border-radius: 8px; background: #FFFFFF; box-shadow: 0 6px 20px rgba(0,0,0,0.45); display: block; }
+    .log-box { font-family: Consolas, monospace; font-size: 12px; max-height: 440px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
     .log-line { color: #CBD5E1; }
     .log-ERROR { color: #FCA5A5; }
     .log-DONE { color: #6EE7B7; }
@@ -114,6 +135,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="controls">
+      <button id="btn-stop-resume" class="btn btn-red" onclick="toggleStopPrinting()">⏹ Stop Printing</button>
       <button id="btn-autoprint" class="btn btn-green" onclick="toggleAutoPrint()">Auto-Print: ON</button>
       <button class="btn btn-blue" onclick="runTestPrint()">Test Print</button>
       <button class="btn btn-warn" onclick="injectJam()">Simulate Jam 🧪</button>
@@ -157,6 +179,17 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button class="btn btn-green" onclick="openSettings()">Configure Printer ⚙</button>
           <button class="btn btn-blue" onclick="enableSimulatorQuick()">Use Virtual Simulator</button>
         </div>
+      </div>
+    </section>
+
+    <!-- Operator Paused Banner -->
+    <section id="operator-pause-banner" style="display: none; margin-bottom: 18px; padding: 16px 20px; border-radius: 16px; background: rgba(245,158,11,0.14); border: 2px solid rgba(245,158,11,0.5);">
+      <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;">
+        <div>
+          <h2 style="font-size:17px; color:#FCD34D; margin-bottom:4px;">⏸️ Printing Paused by Shopkeeper</h2>
+          <p style="font-size:13px; color:#FEF3C7;">Customers checking the live website queue are currently seeing a "Printing Paused Temporarily" notice. Click Resume whenever you are ready.</p>
+        </div>
+        <button class="btn btn-green" onclick="resumePrinting()">▶ Resume Printing</button>
       </div>
     </section>
 
@@ -213,9 +246,29 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
 
       <div class="panel">
-        <div class="panel-title"><span>Today's Print History &amp; Logs</span></div>
-        <div id="today-history-box" style="margin-bottom: 12px; font-size: 12.5px; color: var(--muted);"></div>
-        <div class="log-box" id="log-box"></div>
+        <div class="panel-title">
+          <div class="tab-bar">
+            <button id="tab-btn-preview" class="tab-btn active" onclick="switchRightTab('preview')">📄 Live PDF Preview</button>
+            <button id="tab-btn-logs" class="tab-btn" onclick="switchRightTab('logs')">📜 Today's History &amp; Logs</button>
+          </div>
+          <button id="btn-preview-follow" class="tab-btn" style="display:none;" onclick="followActivePreview()">↺ Follow Live Job</button>
+        </div>
+
+        <div id="tab-preview">
+          <div class="preview-meta" id="preview-meta">
+            <span style="color: var(--muted);">Waiting for an active or queued document to preview...</span>
+          </div>
+          <div class="preview-scroll" id="preview-scroll-box">
+            <div style="color: var(--muted); text-align: center; padding: 80px 20px; font-size: 13.5px;">
+              No active print job yet. As soon as a customer submits a paid PDF, all pages will load here for full scroll preview.
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-logs" style="display:none;">
+          <div id="today-history-box" style="margin-bottom: 12px; font-size: 12.5px; color: var(--muted);"></div>
+          <div class="log-box" id="log-box"></div>
+        </div>
       </div>
     </section>
   </main>
@@ -248,6 +301,28 @@ DASHBOARD_HTML = r"""<!doctype html>
   <script>
     let latestState = null;
     let lastKnownQueueIds = new Set();
+    let activeRightTab = 'preview';
+    let manualPreviewId = null;
+    let currentPreviewKey = '';
+
+    function switchRightTab(tab) {
+      activeRightTab = tab;
+      document.getElementById('tab-preview').style.display = tab === 'preview' ? 'block' : 'none';
+      document.getElementById('tab-logs').style.display = tab === 'logs' ? 'block' : 'none';
+      document.getElementById('tab-btn-preview').className = tab === 'preview' ? 'tab-btn active' : 'tab-btn';
+      document.getElementById('tab-btn-logs').className = tab === 'logs' ? 'tab-btn active' : 'tab-btn';
+    }
+
+    function previewQueueJob(jobId) {
+      manualPreviewId = jobId;
+      switchRightTab('preview');
+      if (latestState) renderPreviewPane(latestState);
+    }
+
+    function followActivePreview() {
+      manualPreviewId = null;
+      if (latestState) renderPreviewPane(latestState);
+    }
 
     function playChime() {
       try {
@@ -308,9 +383,18 @@ DASHBOARD_HTML = r"""<!doctype html>
 
       const autoBtn = document.getElementById('btn-autoprint');
       const setupDone = !!st.settings.setup_completed;
-      const isAuto = setupDone && !!st.settings.auto_print && !st.auto_paused_reason;
+      const opPaused = !!st.operator_paused;
+      const isAuto = setupDone && !!st.settings.auto_print && !opPaused && !st.auto_paused_reason;
       autoBtn.textContent = !setupDone ? 'Auto-Print: SETUP NEEDED' : (isAuto ? 'Auto-Print: ON' : 'Auto-Print: PAUSED');
       autoBtn.className = isAuto ? 'btn btn-green' : 'btn btn-warn';
+
+      const stopBtn = document.getElementById('btn-stop-resume');
+      if (stopBtn) {
+        stopBtn.textContent = opPaused ? '▶ Resume Printing' : '⏹ Stop Printing';
+        stopBtn.className = opPaused ? 'btn btn-green' : 'btn btn-red';
+      }
+      const opBanner = document.getElementById('operator-pause-banner');
+      if (opBanner) opBanner.style.display = opPaused ? 'block' : 'none';
 
       const sb = document.getElementById('setup-banner');
       if (sb) sb.style.display = setupDone ? 'none' : 'block';
@@ -351,13 +435,17 @@ DASHBOARD_HTML = r"""<!doctype html>
             <span class="pill pill-blue">${esc(aj.printer)}</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <div style="font-size:12.5px; color:#CBD5E1;">${esc(aj.stage)} (${aj.current_page}/${aj.total_pages})</div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+            <div style="font-size:12.5px; color:#CBD5E1;">${esc(aj.stage)} (${aj.current_page}/${aj.total_pages})</div>
+            <button class="btn btn-red" style="padding:5px 11px; font-size:12px;" onclick="stopPrinting()">⏹ Stop Now</button>
+          </div>
         `;
       } else {
         op.className = 'panel';
         obadge.className = 'pill';
-        obadge.textContent = st.auto_paused_reason ? 'Paused' : 'Idle';
-        ob.innerHTML = `<div style="color: var(--muted); padding: 14px 0;">${st.auto_paused_reason ? 'Paused: ' + esc(st.auto_paused_reason) : 'No print job active right now. Ready for incoming jobs.'}</div>`;
+        obadge.textContent = opPaused ? 'Stopped' : (st.auto_paused_reason ? 'Paused' : 'Idle');
+        const resumeInline = opPaused ? `<div style="margin-top:10px;"><button class="btn btn-green" onclick="resumePrinting()">▶ Resume Printing</button></div>` : '';
+        ob.innerHTML = `<div style="color: var(--muted); padding: 10px 0;">${st.auto_paused_reason ? 'Paused: ' + esc(st.auto_paused_reason) : 'No print job active right now. Ready for incoming jobs.'}${resumeInline}</div>`;
       }
 
       // Up Next Card
@@ -397,6 +485,7 @@ DASHBOARD_HTML = r"""<!doctype html>
             <td>${q.pages}p × ${q.copies} · ${q.color === 'color' ? 'Colour' : 'B&W'} ${q.duplex ? '· Duplex' : ''}</td>
             <td>${q.local_pdf_path ? '<span class="pill pill-green">Cached ✓</span>' : '<span class="pill">Syncing...</span>'}</td>
             <td style="white-space:nowrap;">
+              <button class="btn btn-blue" style="padding:5px 8px; font-size:12px;" title="Preview PDF" onclick="previewQueueJob('${q.id}')">👁</button>
               <button class="btn btn-green" style="padding:5px 9px; font-size:12px;" onclick="printNow('${q.id}')">Print ▶</button>
               <button class="btn" style="padding:5px 9px; font-size:12px;" onclick="rescheduleQueued('${q.id}')">Back ⏭</button>
             </td>
@@ -415,6 +504,101 @@ DASHBOARD_HTML = r"""<!doctype html>
       lb.innerHTML = (st.logs || []).slice(0, 35).map(l =>
         `<div class="log-line log-${esc(l.level)}">[${esc(l.time)}] [${esc(l.level)}] ${esc(l.msg)}</div>`
       ).join('');
+
+      renderPreviewPane(st);
+    }
+
+    async function renderPreviewPane(st) {
+      const metaEl = document.getElementById('preview-meta');
+      const boxEl = document.getElementById('preview-scroll-box');
+      const followBtn = document.getElementById('btn-preview-follow');
+
+      let pj = st.preview_job;
+      if (manualPreviewId) {
+        const match = (st.active_job && st.active_job.id === manualPreviewId)
+          ? { id: st.active_job.id, filename: st.active_job.filename, pages: st.active_job.total_pages, has_pdf: true, source: 'printing' }
+          : (st.queue || []).find(q => q.id === manualPreviewId);
+        if (match) {
+          pj = { id: match.id, filename: match.filename, pages: match.pages || 1, has_pdf: match.has_pdf !== undefined ? match.has_pdf : !!match.local_pdf_path, source: match.source || 'selected' };
+        } else {
+          manualPreviewId = null;
+        }
+      }
+      if (followBtn) followBtn.style.display = manualPreviewId ? 'inline-block' : 'none';
+
+      if (!pj) {
+        if (currentPreviewKey !== 'none') {
+          currentPreviewKey = 'none';
+          metaEl.innerHTML = `<span style="color: var(--muted);">Waiting for an active or queued document to preview...</span>`;
+          boxEl.innerHTML = `<div style="color: var(--muted); text-align: center; padding: 80px 20px; font-size: 13.5px;">No active print job yet. As soon as a customer submits a paid PDF, all pages will load here for full scroll preview.</div>`;
+        }
+        return;
+      }
+
+      const srcBadge = pj.source === 'printing'
+        ? `<span class="pill pill-green">PRINTING NOW</span>`
+        : (pj.source === 'fault' ? `<span class="pill" style="background:rgba(239,68,68,0.2);color:#FCA5A5;">PAUSED / STOPPED</span>`
+        : `<span class="pill pill-blue">${pj.source === 'selected' ? 'SELECTED' : 'UP NEXT'}</span>`);
+      const progText = (st.active_job && st.active_job.id === pj.id)
+        ? `Page ${st.active_job.current_page}/${st.active_job.total_pages}`
+        : `${pj.pages} page${pj.pages === 1 ? '' : 's'}`;
+      metaEl.innerHTML = `
+        <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+          ${srcBadge}
+          <strong style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:260px;">${esc(pj.filename)}</strong>
+        </div>
+        <span style="color:#CBD5E1; font-weight:700;">${esc(progText)} · Scroll to view all pages</span>
+      `;
+
+      const key = `${pj.id}:${pj.has_pdf}:${pj.pages}`;
+      if (key === currentPreviewKey) return;
+      currentPreviewKey = key;
+
+      if (!pj.has_pdf) {
+        boxEl.innerHTML = `<div style="color: var(--muted); text-align: center; padding: 60px 20px;">Downloading PDF from server for local preview...</div>`;
+        return;
+      }
+
+      try {
+        const info = await api(`/api/preview/${encodeURIComponent(pj.id)}/info`);
+        if (currentPreviewKey !== key) return;
+        if (!info.ok) {
+          boxEl.innerHTML = `<div style="color: var(--muted); text-align: center; padding: 60px 20px;">Preview unavailable (${esc(info.error || 'not cached')}).</div>`;
+          return;
+        }
+        if (info.mode === 'images' && info.pages > 0) {
+          let html = '';
+          for (let p = 1; p <= info.pages; p++) {
+            html += `
+              <div class="preview-page-card">
+                <div class="preview-page-label">Page ${p} of ${info.pages}</div>
+                <img class="preview-page-img" src="/api/preview/${encodeURIComponent(pj.id)}/page/${p}?v=${encodeURIComponent(key)}" loading="lazy" alt="Page ${p}">
+              </div>
+            `;
+          }
+          boxEl.innerHTML = html;
+        } else {
+          boxEl.innerHTML = `<iframe src="/api/preview/${encodeURIComponent(pj.id)}#toolbar=1&view=FitH" style="width:100%; height:550px; border:0; border-radius:8px; background:#111;"></iframe>`;
+        }
+      } catch (e) {
+        boxEl.innerHTML = `<div style="color: #FCA5A5; text-align: center; padding: 40px 20px;">Could not load PDF preview.</div>`;
+      }
+    }
+
+    async function toggleStopPrinting() {
+      if (latestState && latestState.operator_paused) {
+        await resumePrinting();
+      } else {
+        await stopPrinting();
+      }
+    }
+    async function stopPrinting() {
+      await api('/api/stop-printing', {reason: 'Printing paused by shopkeeper'});
+      refreshState();
+    }
+    async function resumePrinting() {
+      await api('/api/resume-printing', {});
+      refreshState();
     }
 
     async function toggleAutoPrint() {
@@ -526,16 +710,54 @@ def create_ui_server(controller, host="127.0.0.1", port=8765):
             raw = self.rfile.read(ln) if ln > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
+        def _send_bytes(self, content_type, data_bytes, code=200, extra_headers=None):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data_bytes)))
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
+            self.end_headers()
+            self.wfile.write(data_bytes)
+
         def do_GET(self):
-            if self.path == "/" or self.path.startswith("/?"):
-                body = DASHBOARD_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            elif self.path == "/api/state":
+            clean_path = self.path.split("?", 1)[0]
+            if clean_path == "/":
+                self._send_bytes("text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
+            elif clean_path == "/api/state":
                 self._send_json(controller.get_dashboard_state())
+            elif clean_path.startswith("/api/preview/"):
+                parts = [unquote(p) for p in clean_path[len("/api/preview/"):].split("/") if p]
+                job_id = parts[0] if parts else ""
+                pdf_path = controller.get_preview_pdf_path(job_id)
+                if not pdf_path:
+                    self._send_json({"ok": False, "error": "cached pdf not found"}, 404)
+                    return
+                if len(parts) == 2 and parts[1] == "info":
+                    pages = spooler_win.get_pdf_page_count(pdf_path)
+                    mode = "images" if spooler_win.HAS_PDFIUM else "iframe"
+                    self._send_json({"ok": True, "job_id": job_id, "pages": pages, "mode": mode})
+                elif len(parts) == 3 and parts[1] == "page":
+                    try:
+                        page_num = int(parts[2])
+                    except ValueError:
+                        self._send_json({"ok": False, "error": "invalid page number"}, 400)
+                        return
+                    png_bytes = spooler_win.render_pdf_page_png(pdf_path, page_num)
+                    if not png_bytes:
+                        self._send_json({"ok": False, "error": "page render unavailable"}, 404)
+                        return
+                    self._send_bytes("image/png", png_bytes, extra_headers={"Cache-Control": "public, max-age=300"})
+                elif len(parts) == 1:
+                    with open(pdf_path, "rb") as f:
+                        pdf_bytes = f.read()
+                    self._send_bytes(
+                        "application/pdf",
+                        pdf_bytes,
+                        extra_headers={"Content-Disposition": f'inline; filename="{job_id}.pdf"'},
+                    )
+                else:
+                    self._send_json({"error": "not found"}, 404)
             else:
                 self._send_json({"error": "not found"}, 404)
 
@@ -544,10 +766,18 @@ def create_ui_server(controller, host="127.0.0.1", port=8765):
             if self.path == "/api/settings":
                 if data.pop("clear_pause", False):
                     controller.auto_paused_reason = ""
+                    controller.operator_pause_requested = bool(data.get("operator_paused", False))
+                    data.setdefault("operator_paused", False)
                 updated = controller.store.update_settings(data)
                 if "auto_start" in data:
                     set_windows_autostart(bool(data["auto_start"]))
                 self._send_json({"ok": True, "settings": updated})
+            elif self.path == "/api/stop-printing":
+                ok, msg = controller.stop_printing(data.get("reason") or "Printing paused by shopkeeper")
+                self._send_json({"ok": ok, "message": msg})
+            elif self.path == "/api/resume-printing":
+                ok, msg = controller.resume_printing()
+                self._send_json({"ok": ok, "message": msg})
             elif self.path == "/api/print-now":
                 controller.print_now(data.get("job_id"))
                 self._send_json({"ok": True})

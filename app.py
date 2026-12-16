@@ -4572,14 +4572,24 @@ def queue():
 
       {% set active_alert = namespace(station=None) %}
       {% for st in station_alerts %}
-        {% if st.get('printer_state') in ('paper_jam', 'paper_out', 'offline', 'paused_jam', 'error') %}
+        {% if st.get('printer_state') in ('paused_operator', 'paper_jam', 'paper_out', 'offline', 'paused_jam', 'error') %}
           {% set active_alert.station = st %}
         {% endif %}
       {% endfor %}
       {% if active_alert.station %}
+      {% if active_alert.station.get('printer_state') == 'paused_operator' %}
+      <div id="operatorPauseBanner" style="margin-bottom: 16px; padding: 14px 16px; border-radius: 12px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #FDE68A; font-size: 13.5px; font-weight: 600; display: flex; align-items: center; gap: 10px;">
+        <span style="font-size: 18px;">⏸️</span>
+        <div>
+          <div style="color: #FCD34D; font-weight: 700;">Printing Paused Temporarily ({{ active_alert.station.get('pc_name', 'Counter PC') }})</div>
+          <div style="font-size: 12.5px; font-weight: 500; color: #FDE68A; margin-top: 2px;">{{ active_alert.station.get('detail') or 'Printing has been paused by the shopkeeper. Your queue number is safe and printing will resume shortly.' }}</div>
+        </div>
+      </div>
+      {% else %}
       <div style="margin-bottom: 16px; padding: 12px 16px; border-radius: 10px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #FCD34D; font-size: 13.5px; font-weight: 600;">
         ⚠️ Shop Printer Notice ({{ active_alert.station.get('pc_name', 'Counter PC') }}): {{ active_alert.station.get('detail') or 'Printer paused temporarily — operator is resolving and printing will resume shortly.' }}
       </div>
+      {% endif %}
       {% endif %}
 
       {% if your_job %}

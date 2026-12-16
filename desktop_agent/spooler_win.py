@@ -5,6 +5,7 @@ printer prints silently at 300 DPI with DEVMODE duplex/color/paper controls and 
 hardware jam/out-of-paper fault detection.
 """
 
+import io
 import os
 import sys
 import time
@@ -126,6 +127,39 @@ def get_printer_health(printer_name):
     return "ready", "Ready"
 
 
+def get_pdf_page_count(pdf_path):
+    """Returns total number of pages in a cached PDF cleanly."""
+    if not pdf_path or not os.path.exists(pdf_path):
+        return 0
+    if HAS_PDFIUM:
+        doc = pdfium.PdfDocument(pdf_path)
+        try:
+            return len(doc)
+        finally:
+            doc.close()
+    from pypdf import PdfReader
+    return len(PdfReader(pdf_path).pages)
+
+
+def render_pdf_page_png(pdf_path, page_num, scale=1.45):
+    """Renders a 1-indexed PDF page to PNG bytes using pypdfium2 (None if unavailable)."""
+    if not HAS_PDFIUM or not pdf_path or not os.path.exists(pdf_path):
+        return None
+    doc = pdfium.PdfDocument(pdf_path)
+    try:
+        idx = int(page_num) - 1
+        if idx < 0 or idx >= len(doc):
+            return None
+        page = doc[idx]
+        bitmap = page.render(scale=scale)
+        pil_img = bitmap.to_pil().convert("RGB")
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+    finally:
+        doc.close()
+
+
 def print_pdf_with_monitor(
     pdf_path,
     job_id,
@@ -138,6 +172,7 @@ def print_pdf_with_monitor(
     is_sim=False,
     on_progress=None,
     fault_injector=None,
+    stop_checker=None,
 ):
     """Spools PDF to Windows printer (or simulator) and monitors Spooler for jam/failure.
 
@@ -146,19 +181,18 @@ def print_pdf_with_monitor(
     if not os.path.exists(pdf_path):
         return {"ok": False, "error_code": "missing_file", "message": "Cached PDF missing", "pages_printed": 0}
 
-    # Count pages cleanly
-    total_pages = 1
-    if HAS_PDFIUM:
-        doc = pdfium.PdfDocument(pdf_path)
-        total_pages = len(doc)
-        doc.close()
-    else:
-        from pypdf import PdfReader
-        total_pages = len(PdfReader(pdf_path).pages)
+    total_pages = max(1, get_pdf_page_count(pdf_path))
 
-    # Simulator / No Physical Printer Path (also allows testing paper jams safely!)
+    # Simulator / No Physical Printer Path (also allows testing paper jams & operator stop safely!)
     if is_sim or not printer_name or (IS_WINDOWS and not HAS_WIN32):
         for p_idx in range(1, total_pages + 1):
+            if stop_checker and stop_checker():
+                return {
+                    "ok": False,
+                    "error_code": "paused_operator",
+                    "message": f"Stopped by shopkeeper at page {p_idx} of {total_pages}",
+                    "pages_printed": max(0, p_idx - 1),
+                }
             if fault_injector and fault_injector():
                 return {
                     "ok": False,
@@ -168,7 +202,16 @@ def print_pdf_with_monitor(
                 }
             if on_progress:
                 on_progress(p_idx, total_pages, f"Simulating page {p_idx} of {total_pages}...")
-            time.sleep(0.9)
+            # Sleep in short slices so clicking Stop interrupts promptly
+            for _ in range(9):
+                if stop_checker and stop_checker():
+                    return {
+                        "ok": False,
+                        "error_code": "paused_operator",
+                        "message": f"Stopped by shopkeeper after page {p_idx} of {total_pages}",
+                        "pages_printed": p_idx,
+                    }
+                time.sleep(0.1)
         return {"ok": True, "error_code": "", "message": "Printed in simulator", "pages_printed": total_pages}
 
     # Windows Production GDI + Spooler Path (pywin32 + pypdfium2)
@@ -184,6 +227,7 @@ def print_pdf_with_monitor(
             orientation=orientation,
             on_progress=on_progress,
             fault_injector=fault_injector,
+            stop_checker=stop_checker,
         )
 
     # macOS / Linux CUPS fallback
@@ -200,7 +244,7 @@ def print_pdf_with_monitor(
         return {"ok": False, "error_code": "cups_error", "message": str(e), "pages_printed": 0}
 
 
-def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, paper_size, orientation, on_progress, fault_injector):
+def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, paper_size, orientation, on_progress, fault_injector, stop_checker=None):
     """Renders 300 DPI pages directly to Windows GDI Device Context and monitors Win32 Spooler."""
     doc_title = f"PrinterOfAs_{job_id}"
     h_printer = win32print.OpenPrinter(printer_name)
@@ -234,6 +278,14 @@ def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, pa
             printable_h = hdc.GetDeviceCaps(win32con.VERTRES)
             hdc.StartDoc(doc_title)
             for idx in range(total_pages):
+                if stop_checker and stop_checker():
+                    hdc.AbortDoc()
+                    return {
+                        "ok": False,
+                        "error_code": "paused_operator",
+                        "message": f"Stopped by shopkeeper at page {idx + 1} of {total_pages}",
+                        "pages_printed": idx,
+                    }
                 if fault_injector and fault_injector():
                     hdc.AbortDoc()
                     return {
@@ -268,6 +320,21 @@ def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, pa
             on_progress(total_pages, total_pages, "Waiting for hardware print completion...")
         deadline = time.time() + max(60, total_pages * copies * 10)
         while time.time() < deadline:
+            if stop_checker and stop_checker():
+                try:
+                    jobs = win32print.EnumJobs(h_printer, 0, -1, 1)
+                    our_job = next((jb for jb in jobs if doc_title in str(jb.get("pDocument", ""))), None)
+                    done_p = int(our_job.get("PagesPrinted") or pages_sent) if our_job else pages_sent
+                    if our_job and our_job.get("JobId"):
+                        win32print.SetJob(h_printer, int(our_job["JobId"]), 0, None, win32print.JOB_CONTROL_CANCEL)
+                except Exception:
+                    done_p = pages_sent
+                return {
+                    "ok": False,
+                    "error_code": "paused_operator",
+                    "message": f"Stopped by shopkeeper ({done_p} of {total_pages} pages printed)",
+                    "pages_printed": done_p,
+                }
             if fault_injector and fault_injector():
                 return {"ok": False, "error_code": "paper_jam", "message": "Simulated paper jam in spooler", "pages_printed": max(0, total_pages - 1)}
 

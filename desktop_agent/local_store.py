@@ -28,6 +28,7 @@ DEFAULT_SETTINGS = {
     "color_printer": "",
     "auto_print": False,
     "setup_completed": False,
+    "operator_paused": False,
     "chime_enabled": True,
     "auto_start": False,
 }

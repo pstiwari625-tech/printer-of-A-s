@@ -28,7 +28,8 @@ class PrintAgentController:
         self.active_job_ui = None
         self.next_job_ui = None
         self.fault_job = None
-        self.auto_paused_reason = ""
+        self.operator_pause_requested = bool(self.store.get_settings().get("operator_paused"))
+        self.auto_paused_reason = "Printing paused by shopkeeper" if self.operator_pause_requested else ""
         self.inject_fault_once = False
         self._threads_started = False
 
@@ -155,45 +156,87 @@ class PrintAgentController:
                 self.last_sync_error = str(e)
             self._stop_event.wait(2.5)
 
+    def _send_heartbeat_once(self):
+        cfg = self.store.get_settings()
+        printers = spooler_win.list_printers()
+        p_name = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
+        if cfg.get("mode") == "sim":
+            p_state, p_detail = "sim", "Virtual Simulator Active"
+        elif not cfg.get("setup_completed"):
+            p_state, p_detail = "setup_required", "Printer setup pending — Auto-Print paused"
+        elif not p_name:
+            p_state, p_detail = "offline", "No printer connected"
+        else:
+            p_state, p_detail = spooler_win.get_printer_health(p_name)
+
+        if cfg.get("operator_paused") or self.operator_pause_requested:
+            p_state = "paused_operator"
+            p_detail = "Printing paused temporarily by shopkeeper — queue will resume shortly."
+        elif self.fault_job:
+            p_state = self.fault_job.get("error_code") or "paused_jam"
+            p_detail = self.fault_job.get("error_message") or "Paused for operator recovery"
+        elif self.active_job_ui:
+            p_state = "printing"
+            p_detail = f"Printing {self.active_job_ui.get('filename', '')}"
+
+        self._api_json("/api/worker/heartbeat", method="POST", data={
+            "station_id": cfg.get("station_id"),
+            "pc_name": cfg.get("pc_name"),
+            "printer_state": p_state,
+            "active_printer": p_name,
+            "printers": [p["name"] for p in printers],
+            "detail": p_detail,
+            "active_job_id": (self.active_job_ui or {}).get("id", ""),
+        })
+
     def _heartbeat_loop(self):
         while not self._stop_event.is_set():
             try:
-                cfg = self.store.get_settings()
-                printers = spooler_win.list_printers()
-                p_name = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
-                if cfg.get("mode") == "sim":
-                    p_state, p_detail = "sim", "Virtual Simulator Active"
-                elif not cfg.get("setup_completed"):
-                    p_state, p_detail = "setup_required", "Printer setup pending — Auto-Print paused"
-                elif not p_name:
-                    p_state, p_detail = "offline", "No printer connected"
-                else:
-                    p_state, p_detail = spooler_win.get_printer_health(p_name)
-
-                if self.fault_job:
-                    p_state = self.fault_job.get("error_code") or "paused_jam"
-                    p_detail = self.fault_job.get("error_message") or "Paused for operator recovery"
-                elif self.active_job_ui:
-                    p_state = "printing"
-                    p_detail = f"Printing {self.active_job_ui.get('filename', '')}"
-
-                self._api_json("/api/worker/heartbeat", method="POST", data={
-                    "station_id": cfg.get("station_id"),
-                    "pc_name": cfg.get("pc_name"),
-                    "printer_state": p_state,
-                    "active_printer": p_name,
-                    "printers": [p["name"] for p in printers],
-                    "detail": p_detail,
-                    "active_job_id": (self.active_job_ui or {}).get("id", ""),
-                })
+                self._send_heartbeat_once()
             except Exception:
                 pass
             self._stop_event.wait(5.0)
 
+    def stop_printing(self, reason="Printing paused by shopkeeper"):
+        self.operator_pause_requested = True
+        self.auto_paused_reason = reason
+        self.store.update_settings({"operator_paused": True})
+        self.add_log("STOP pressed: printing paused — customers notified on live queue.", "WARN")
+        def _notify():
+            try:
+                self._send_heartbeat_once()
+            except Exception:
+                pass
+        threading.Thread(target=_notify, daemon=True).start()
+        return True, reason
+
+    def resume_printing(self):
+        self.operator_pause_requested = False
+        self.store.update_settings({"operator_paused": False})
+        if self.fault_job and self.fault_job.get("error_code") == "paused_operator":
+            self.auto_paused_reason = "Stopped job waiting — click Resume Range or Reprint in recovery bar"
+        else:
+            self.auto_paused_reason = ""
+        self.add_log("RESUME pressed: queue active again.", "DONE")
+        def _notify():
+            try:
+                self._send_heartbeat_once()
+            except Exception:
+                pass
+        threading.Thread(target=_notify, daemon=True).start()
+        return True, "Printing resumed"
+
     def _print_loop(self):
         while not self._stop_event.is_set():
             cfg = self.store.get_settings()
-            if cfg.get("auto_print") and cfg.get("setup_completed") and not self.auto_paused_reason and not self.fault_job:
+            if (
+                cfg.get("auto_print")
+                and cfg.get("setup_completed")
+                and not cfg.get("operator_paused")
+                and not self.operator_pause_requested
+                and not self.auto_paused_reason
+                and not self.fault_job
+            ):
                 cached = self.store.get_active_cached_jobs()
                 first_queued = next((c for c in cached if c["status"] == "queued"), None)
                 if first_queued:
@@ -285,6 +328,7 @@ class PrintAgentController:
                 is_sim=is_sim,
                 on_progress=_on_prog,
                 fault_injector=_fault_check,
+                stop_checker=lambda: self.operator_pause_requested,
             )
 
             if res["ok"]:
@@ -302,13 +346,17 @@ class PrintAgentController:
                 self.store.mark_job_fault(job_id, res["error_code"], res["message"], abs_last_page)
                 self.fault_job = self.store.get_cached_job(job_id)
                 self.auto_paused_reason = res["message"]
-                self.add_log(f"FAULT on #{job_id}: {res['message']} (stopped at page {abs_last_page})", "ERROR")
+                level = "WARN" if res.get("error_code") == "paused_operator" else "ERROR"
+                prefix = "PAUSED" if res.get("error_code") == "paused_operator" else "FAULT"
+                self.add_log(f"{prefix} on #{job_id}: {res['message']} (stopped after page {abs_last_page})", level)
 
             self.active_job_ui = None
 
     def print_now(self, job_id, override_printer=None):
         def _runner():
             try:
+                self.operator_pause_requested = False
+                self.store.update_settings({"operator_paused": False})
                 claimed = self._api_json(f"/api/job/{job_id}/claim", method="POST")
                 if claimed and claimed.get("job"):
                     self.fault_job = None
@@ -324,9 +372,12 @@ class PrintAgentController:
             return False, "Job not found in local cache"
 
         def _runner():
+            self.operator_pause_requested = False
+            self.store.update_settings({"operator_paused": False})
             self.store.clear_job_fault(job_id, new_status="printing")
             self.fault_job = None
             self.auto_paused_reason = ""
+            threading.Thread(target=lambda: self._safe_heartbeat(), daemon=True).start()
             job_payload = dict(cj)
             job_payload["file_url"] = f"/api/job/{job_id}/file?token={self.store.get_settings()['token']}"
             self._execute_job(
@@ -373,6 +424,27 @@ class PrintAgentController:
                 self.add_log(f"Diagnostic test error: {e}", "ERROR")
         threading.Thread(target=_runner, daemon=True).start()
 
+    def _safe_heartbeat(self):
+        try:
+            self._send_heartbeat_once()
+        except Exception:
+            pass
+
+    def get_preview_pdf_path(self, job_id):
+        """Returns cached PDF path for live preview (preferring prepared PDF if active)."""
+        if not job_id:
+            return None
+        prep_pdf = os.path.join(self.store.cache_dir, f"{job_id}_prepared.pdf")
+        if self.active_job_ui and self.active_job_ui.get("id") == job_id and os.path.exists(prep_pdf):
+            return prep_pdf
+        src_pdf = self.store.cached_pdf_path(job_id)
+        if os.path.exists(src_pdf):
+            return src_pdf
+        cj = self.store.get_cached_job(job_id)
+        if cj and cj.get("local_pdf_path") and os.path.exists(cj["local_pdf_path"]):
+            return cj["local_pdf_path"]
+        return None
+
     def get_dashboard_state(self):
         cfg = self.store.get_settings()
         local_stats = self.store.get_today_stats()
@@ -403,6 +475,19 @@ class PrintAgentController:
 
         cached = self.store.get_active_cached_jobs()
         queued = [c for c in cached if c["status"] == "queued"]
+        preview_src = self.active_job_ui or self.fault_job or (queued[0] if queued else None)
+        preview_job = None
+        if preview_src:
+            p_id = preview_src.get("id")
+            p_path = self.get_preview_pdf_path(p_id)
+            preview_job = {
+                "id": p_id,
+                "filename": preview_src.get("filename", "Document.pdf"),
+                "pages": int(preview_src.get("total_pages") or preview_src.get("pages") or 1),
+                "has_pdf": bool(p_path),
+                "source": "printing" if self.active_job_ui else ("fault" if self.fault_job else "next"),
+            }
+        operator_paused = bool(cfg.get("operator_paused") or self.operator_pause_requested)
         return {
             "connected": self.connected,
             "last_sync_error": self.last_sync_error,
@@ -412,8 +497,10 @@ class PrintAgentController:
             "today_stats": merged_stats,
             "active_job": self.active_job_ui,
             "next_job": queued[0] if queued else None,
+            "preview_job": preview_job,
             "queue": queued,
             "fault_job": self.fault_job,
+            "operator_paused": operator_paused,
             "auto_paused_reason": self.auto_paused_reason,
             "logs": list(self.logs),
         }
