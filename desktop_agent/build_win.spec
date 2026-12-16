@@ -1,9 +1,12 @@
 # PyInstaller spec for PrinterOfAs-Agent.exe (Windows 64-bit)
 import os
 
+ROOT = os.path.dirname(SPECPATH)
+ICON_PATH = os.path.join(SPECPATH, 'app_icon.ico')
+
 a = Analysis(
-    ['desktop_agent/main.py'],
-    pathex=['.'],
+    [os.path.join(SPECPATH, 'main.py')],
+    pathex=[ROOT],
     binaries=[],
     datas=[],
     hiddenimports=[
@@ -31,5 +34,5 @@ exe = EXE(
     strip=False,
     upx=True,
     console=False,
-    icon='static/favicon.png' if os.path.exists('static/favicon.png') else None,
+    icon=ICON_PATH if os.path.exists(ICON_PATH) else None,
 )
