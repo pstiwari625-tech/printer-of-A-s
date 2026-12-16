@@ -1,0 +1,550 @@
+"""Embedded local HTTP UI server for Printer of A's Desktop Print Agent."""
+
+import os
+import sys
+import json
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Printer of A's — Shop Print Agent</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root {
+      --bg: #0D0D11;
+      --card: #16161C;
+      --card2: #1E1F27;
+      --border: rgba(255,255,255,0.09);
+      --accent: #10B981;
+      --blue: #38BDF8;
+      --warn: #F59E0B;
+      --danger: #EF4444;
+      --text: #F8FAFC;
+      --muted: #94A3B8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; min-height: 100vh; }
+    .topbar {
+      background: #111116; border-bottom: 1px solid var(--border); padding: 14px 24px;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-dot { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg,#10B981,#059669); display: flex; align-items: center; justify-content: center; font-size: 18px; }
+    .brand h1 { font-size: 17px; font-weight: 800; }
+    .brand small { font-size: 11.5px; color: var(--muted); display: block; }
+    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      border: 1px solid var(--border); background: var(--card2); color: var(--text);
+      padding: 8px 14px; border-radius: 9px; font-size: 13px; font-weight: 700; cursor: pointer;
+    }
+    .btn:hover { filter: brightness(1.12); }
+    .btn-green { background: #10B981; color: #042F2E; border-color: #10B981; }
+    .btn-warn { background: rgba(245,158,11,0.16); color: #FCD34D; border-color: rgba(245,158,11,0.4); }
+    .btn-red { background: rgba(239,68,68,0.18); color: #FCA5A5; border-color: rgba(239,68,68,0.45); }
+    .btn-blue { background: rgba(56,189,248,0.16); color: #7DD3FC; border-color: rgba(56,189,248,0.4); }
+
+    .container { max-width: 1280px; margin: 0 auto; padding: 20px 24px 40px; }
+
+    /* Today's Stats Grid */
+    .stats-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .stat-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; }
+    .stat-value { font-size: 28px; font-weight: 800; margin: 6px 0 4px; color: #FFFFFF; }
+    .stat-sub { font-size: 12px; color: var(--muted); }
+
+    /* Ongoing + Up Next Row */
+    .hero-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; margin-bottom: 18px; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; }
+    .panel-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); font-weight: 800; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
+
+    .ongoing-active { border-color: rgba(16,185,129,0.45); background: linear-gradient(180deg, rgba(16,185,129,0.08), var(--card)); }
+    .job-big-title { font-size: 20px; font-weight: 800; margin: 4px 0 8px; word-break: break-word; }
+    .pill-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .pill { background: rgba(255,255,255,0.07); color: #E2E8F0; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; }
+    .pill-green { background: rgba(16,185,129,0.16); color: #6EE7B7; }
+    .pill-blue { background: rgba(56,189,248,0.16); color: #7DD3FC; }
+    .progress-track { width: 100%; height: 10px; background: rgba(255,255,255,0.08); border-radius: 999px; overflow: hidden; margin-bottom: 8px; }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, #10B981, #38BDF8); transition: width 0.25s ease; }
+
+    /* Fault Recovery Box */
+    .fault-banner {
+      display: none; margin-bottom: 18px; padding: 18px 20px; border-radius: 16px;
+      background: rgba(239,68,68,0.12); border: 2px solid rgba(239,68,68,0.55);
+    }
+    .fault-banner h2 { color: #FCA5A5; font-size: 18px; margin-bottom: 6px; }
+    .fault-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
+    .input-sm { background: #0D0D11; border: 1px solid var(--border); color: #FFFFFF; padding: 7px 10px; border-radius: 8px; width: 70px; font-weight: 700; }
+    .select-sm { background: #0D0D11; border: 1px solid var(--border); color: #FFFFFF; padding: 8px 10px; border-radius: 8px; font-size: 13px; }
+
+    /* Tables */
+    .bottom-grid { display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { text-align: left; color: var(--muted); font-size: 11.5px; text-transform: uppercase; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    td { padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: middle; }
+    .log-box { font-family: Consolas, monospace; font-size: 12px; max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+    .log-line { color: #CBD5E1; }
+    .log-ERROR { color: #FCA5A5; }
+    .log-DONE { color: #6EE7B7; }
+    .log-CACHE { color: #7DD3FC; }
+
+    /* Modal */
+    .modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.75); backdrop-filter: blur(6px); align-items: center; justify-content: center; z-index: 999; padding: 20px; }
+    .modal-card { background: #18181F; border: 1px solid var(--border); border-radius: 16px; padding: 24px; max-width: 480px; width: 100%; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 700; }
+    .field input, .field select { width: 100%; background: #0E0E13; border: 1px solid var(--border); color: #FFFFFF; padding: 9px 12px; border-radius: 9px; font-size: 13.5px; }
+
+    @media (max-width: 960px) {
+      .stats-grid { grid-template-columns: repeat(2, 1fr); }
+      .hero-grid, .bottom-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot">🖨️</div>
+      <div>
+        <h1>Printer of A's — Shop Print Agent</h1>
+        <small id="conn-sub">Connecting to cloud...</small>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btn-autoprint" class="btn btn-green" onclick="toggleAutoPrint()">Auto-Print: ON</button>
+      <button class="btn btn-blue" onclick="runTestPrint()">Test Print</button>
+      <button class="btn btn-warn" onclick="injectJam()">Simulate Jam 🧪</button>
+      <button class="btn" onclick="openSettings()">Settings ⚙</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Today's Printed Counters -->
+    <section class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">Pages Printed Today</div>
+        <div class="stat-value" id="stat-pages" style="color: #10B981;">0</div>
+        <div class="stat-sub" id="stat-pages-sub">B&amp;W: 0 · Colour: 0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Sheets Used Today</div>
+        <div class="stat-value" id="stat-sheets">0</div>
+        <div class="stat-sub">Accounts for Duplex &amp; N-up</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Jobs Done Today</div>
+        <div class="stat-value" id="stat-jobs">0</div>
+        <div class="stat-sub" id="stat-rev">Today Revenue: ₹0.00</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Printer Hardware Health</div>
+        <div class="stat-value" id="stat-health" style="font-size: 19px; margin-top: 10px;">Checking...</div>
+        <div class="stat-sub" id="stat-health-sub">Windows Spooler Monitor</div>
+      </div>
+    </section>
+
+    <!-- Jam / Failure Recovery Box -->
+    <section class="fault-banner" id="fault-banner">
+      <h2 id="fault-title">⚠️ Print Interrupted / Paper Jam</h2>
+      <p id="fault-desc" style="font-size: 13.5px; color: #E2E8F0;"></p>
+      <div class="fault-actions">
+        <label style="font-size: 12.5px; color: #CBD5E1;">Resume from Page:
+          <input type="number" id="fault-start-page" class="input-sm" min="1" value="1">
+        </label>
+        <button class="btn btn-green" onclick="recoverJob('resume')">Resume Range ▶</button>
+        <button class="btn btn-blue" onclick="recoverJob('full')">Reprint Full ↻</button>
+        <select id="fault-backup-printer" class="select-sm"></select>
+        <button class="btn btn-warn" onclick="recoverJob('switch')">Print on Selected Printer ⇄</button>
+        <button class="btn" onclick="rescheduleFault('keep')">Reschedule (#1) ⏭</button>
+        <button class="btn btn-red" onclick="rescheduleFault('back')">Move to Back ⏭</button>
+      </div>
+    </section>
+
+    <!-- Ongoing + Up Next -->
+    <section class="hero-grid">
+      <div class="panel" id="ongoing-panel">
+        <div class="panel-title">
+          <span>Now Printing (Ongoing)</span>
+          <span id="ongoing-badge" class="pill">Idle</span>
+        </div>
+        <div id="ongoing-body" style="color: var(--muted); padding: 20px 0;">Waiting for next paid customer job...</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>Up Next in Queue</span>
+          <span id="queue-count-pill" class="pill">0 waiting</span>
+        </div>
+        <div id="upnext-body" style="color: var(--muted); padding: 20px 0;">No queued jobs waiting.</div>
+      </div>
+    </section>
+
+    <!-- Live Queue & Activity / Today Log -->
+    <section class="bottom-grid">
+      <div class="panel">
+        <div class="panel-title"><span>Live Cached Queue</span></div>
+        <div style="overflow-x: auto;">
+          <table>
+            <thead>
+              <tr><th>#</th><th>Document</th><th>Specs</th><th>Cache</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="queue-tbody">
+              <tr><td colspan="5" style="color: var(--muted); text-align:center;">Queue empty</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>Today's Print History &amp; Logs</span></div>
+        <div id="today-history-box" style="margin-bottom: 12px; font-size: 12.5px; color: var(--muted);"></div>
+        <div class="log-box" id="log-box"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Settings Modal -->
+  <div class="modal-bg" id="settings-modal" onclick="if(event.target===this)this.style.display='none'">
+    <div class="modal-card">
+      <h2 style="margin-bottom: 14px; font-size: 18px;">Shop Agent Settings</h2>
+      <div class="field"><label>Server URL</label><input id="cfg-url" type="text"></div>
+      <div class="field"><label>Station Access Token (PI_TOKEN)</label><input id="cfg-token" type="text"></div>
+      <div class="field"><label>Mode</label>
+        <select id="cfg-mode">
+          <option value="auto">Physical Hardware Printer</option>
+          <option value="sim">Virtual Simulator (No Printer)</option>
+        </select>
+      </div>
+      <div class="field"><label>B&amp;W Printer</label><select id="cfg-bw"></select></div>
+      <div class="field"><label>Colour Printer</label><select id="cfg-color"></select></div>
+      <div class="field" style="display:flex; align-items:center; gap:8px;">
+        <input id="cfg-autostart" type="checkbox" style="width:auto;">
+        <label style="margin:0;">Start automatically with Windows</label>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:10px; margin-top: 16px;">
+        <button class="btn" onclick="document.getElementById('settings-modal').style.display='none'">Cancel</button>
+        <button class="btn btn-green" onclick="saveSettings()">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let latestState = null;
+    let lastKnownQueueIds = new Set();
+
+    function playChime() {
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const now = ctx.currentTime;
+        [587.33, 880].forEach((freq, idx) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+          gain.gain.setValueAtTime(0.08, now + idx * 0.14);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.35);
+          osc.connect(gain); gain.connect(ctx.destination);
+          osc.start(now + idx * 0.14); osc.stop(now + idx * 0.14 + 0.36);
+        });
+      } catch (e) {}
+    }
+
+    function esc(s) {
+      const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML;
+    }
+
+    async function api(path, body) {
+      const res = await fetch(path, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+      return res.json();
+    }
+
+    async function refreshState() {
+      try {
+        const st = await api('/api/state');
+        latestState = st;
+        renderState(st);
+      } catch (e) {}
+    }
+
+    function renderState(st) {
+      const s = st.today_stats;
+      document.getElementById('stat-pages').textContent = s.pages_today;
+      document.getElementById('stat-pages-sub').textContent = `B&W: ${s.bw_pages_today} · Colour: ${s.color_pages_today} (${s.date_ist})`;
+      document.getElementById('stat-sheets').textContent = s.sheets_today;
+      document.getElementById('stat-jobs').textContent = s.jobs_done_today;
+      document.getElementById('stat-rev').textContent = `Today Revenue: ₹${Number(s.revenue_today || 0).toFixed(2)}`;
+
+      const h = st.health;
+      const hEl = document.getElementById('stat-health');
+      const hColor = h.state === 'ready' || h.state === 'printing' ? '#10B981' : (h.state === 'sim' ? '#38BDF8' : '#EF4444');
+      hEl.style.color = hColor;
+      hEl.textContent = h.state.toUpperCase().replace('_', ' ');
+      document.getElementById('stat-health-sub').textContent = `${h.printer} — ${h.detail}`;
+
+      document.getElementById('conn-sub').textContent = st.connected
+        ? `Connected · ${st.settings.pc_name} (${st.settings.server_url})`
+        : `Offline / Reconnecting: ${st.last_sync_error || 'Check internet'}`;
+
+      const autoBtn = document.getElementById('btn-autoprint');
+      const isAuto = !!st.settings.auto_print && !st.auto_paused_reason;
+      autoBtn.textContent = isAuto ? 'Auto-Print: ON' : 'Auto-Print: PAUSED';
+      autoBtn.className = isAuto ? 'btn btn-green' : 'btn btn-warn';
+
+      // Fault Banner
+      const fb = document.getElementById('fault-banner');
+      if (st.fault_job) {
+        fb.style.display = 'block';
+        const fj = st.fault_job;
+        const resumeAt = Math.min(fj.pages, Math.max(1, (fj.last_printed_page || 0) + 1));
+        document.getElementById('fault-title').textContent = `⚠️ Fault on #${fj.id}: ${fj.filename}`;
+        document.getElementById('fault-desc').textContent = `${fj.error_message || st.auto_paused_reason} · Total pages: ${fj.pages}`;
+        const spInput = document.getElementById('fault-start-page');
+        if (document.activeElement !== spInput) spInput.value = resumeAt;
+        const sel = document.getElementById('fault-backup-printer');
+        const opts = (st.printers || []).map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.state)})</option>`).join('');
+        sel.innerHTML = opts || `<option value="">Default / Simulator</option>`;
+      } else {
+        fb.style.display = 'none';
+      }
+
+      // Ongoing Card
+      const op = document.getElementById('ongoing-panel');
+      const ob = document.getElementById('ongoing-body');
+      const obadge = document.getElementById('ongoing-badge');
+      if (st.active_job) {
+        const aj = st.active_job;
+        op.className = 'panel ongoing-active';
+        obadge.className = 'pill pill-green';
+        obadge.textContent = `Queue #${aj.queue_no} · Printing`;
+        const pct = aj.total_pages > 0 ? Math.round((aj.current_page / aj.total_pages) * 100) : 15;
+        ob.innerHTML = `
+          <div class="job-big-title">${esc(aj.filename)}</div>
+          <div class="pill-row">
+            <span class="pill">${aj.pages}p × ${aj.copies} copy</span>
+            <span class="pill">${aj.color === 'color' ? 'Colour' : 'B&W'}</span>
+            <span class="pill">${aj.duplex ? 'Duplex' : 'Single-sided'}</span>
+            <span class="pill pill-blue">${esc(aj.printer)}</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div style="font-size:12.5px; color:#CBD5E1;">${esc(aj.stage)} (${aj.current_page}/${aj.total_pages})</div>
+        `;
+      } else {
+        op.className = 'panel';
+        obadge.className = 'pill';
+        obadge.textContent = st.auto_paused_reason ? 'Paused' : 'Idle';
+        ob.innerHTML = `<div style="color: var(--muted); padding: 14px 0;">${st.auto_paused_reason ? 'Paused: ' + esc(st.auto_paused_reason) : 'No print job active right now. Ready for incoming jobs.'}</div>`;
+      }
+
+      // Up Next Card
+      const ub = document.getElementById('upnext-body');
+      document.getElementById('queue-count-pill').textContent = `${st.queue.length} waiting`;
+      if (st.next_job) {
+        const nj = st.next_job;
+        ub.innerHTML = `
+          <div class="job-big-title" style="font-size:17px;">#1 Next: ${esc(nj.filename)}</div>
+          <div class="pill-row">
+            <span class="pill">${nj.pages}p × ${nj.copies} copy</span>
+            <span class="pill">${nj.color === 'color' ? 'Colour' : 'B&W'}</span>
+            <span class="pill">${nj.duplex ? 'Duplex' : 'Single'}</span>
+            <span class="pill">${nj.paper_size || 'A4'} · ${nj.pages_per_sheet || 1}/sheet</span>
+          </div>
+          <button class="btn btn-green" onclick="printNow('${nj.id}')">Print Now ▶</button>
+        `;
+      } else {
+        ub.innerHTML = `<div style="color: var(--muted); padding: 14px 0;">Queue is clear. New paid jobs auto-cache here in 2.5s.</div>`;
+      }
+
+      // Queue Table + Chime on new job
+      const tbody = document.getElementById('queue-tbody');
+      const curIds = new Set(st.queue.map(q => q.id));
+      if (st.settings.chime_enabled && st.queue.some(q => !lastKnownQueueIds.has(q.id)) && lastKnownQueueIds.size > 0) {
+        playChime();
+      }
+      lastKnownQueueIds = curIds;
+
+      if (st.queue.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" style="color: var(--muted); text-align:center;">Queue empty</td></tr>`;
+      } else {
+        tbody.innerHTML = st.queue.map((q, i) => `
+          <tr>
+            <td><strong>#${i + 1}</strong><br><small style="color:var(--muted);">${esc(q.id)}</small></td>
+            <td><strong>${esc(q.filename)}</strong><br><small style="color:var(--muted);">₹${Number(q.amount||0).toFixed(2)}</small></td>
+            <td>${q.pages}p × ${q.copies} · ${q.color === 'color' ? 'Colour' : 'B&W'} ${q.duplex ? '· Duplex' : ''}</td>
+            <td>${q.local_pdf_path ? '<span class="pill pill-green">Cached ✓</span>' : '<span class="pill">Syncing...</span>'}</td>
+            <td style="white-space:nowrap;">
+              <button class="btn btn-green" style="padding:5px 9px; font-size:12px;" onclick="printNow('${q.id}')">Print ▶</button>
+              <button class="btn" style="padding:5px 9px; font-size:12px;" onclick="rescheduleQueued('${q.id}')">Back ⏭</button>
+            </td>
+          </tr>
+        `).join('');
+      }
+
+      // Today's History & Logs
+      const hb = document.getElementById('today-history-box');
+      const rec = s.recent_history || [];
+      hb.innerHTML = rec.length
+        ? rec.slice(0, 5).map(r => `<div>✅ <b>${esc(r.filename)}</b> — ${r.pages_printed}p (${r.sheets_used} sheets) on ${esc(r.printer_name)}</div>`).join('')
+        : 'No completed jobs yet today.';
+
+      const lb = document.getElementById('log-box');
+      lb.innerHTML = (st.logs || []).slice(0, 35).map(l =>
+        `<div class="log-line log-${esc(l.level)}">[${esc(l.time)}] [${esc(l.level)}] ${esc(l.msg)}</div>`
+      ).join('');
+    }
+
+    async function toggleAutoPrint() {
+      if (!latestState) return;
+      const next = !(latestState.settings.auto_print && !latestState.auto_paused_reason);
+      await api('/api/settings', {auto_print: next, clear_pause: true});
+      refreshState();
+    }
+    async function printNow(id) { await api('/api/print-now', {job_id: id}); refreshState(); }
+    async function rescheduleQueued(id) { await api('/api/reschedule', {job_id: id, priority: 'back', reason: 'Moved to back by operator'}); refreshState(); }
+    async function recoverJob(mode) {
+      if (!latestState || !latestState.fault_job) return;
+      const jid = latestState.fault_job.id;
+      const sp = mode === 'resume' ? parseInt(document.getElementById('fault-start-page').value || '1', 10) : 1;
+      const pr = mode === 'switch' ? document.getElementById('fault-backup-printer').value : null;
+      await api('/api/recover', {job_id: jid, start_page: sp, override_printer: pr});
+      refreshState();
+    }
+    async function rescheduleFault(priority) {
+      if (!latestState || !latestState.fault_job) return;
+      await api('/api/reschedule', {job_id: latestState.fault_job.id, priority, reason: latestState.fault_job.error_message || 'Paper jam reschedule'});
+      refreshState();
+    }
+    async function runTestPrint() { await api('/api/test-print', {}); refreshState(); }
+    async function injectJam() { await api('/api/simulate-jam', {}); alert('Next print job will simulate a Paper Jam so you can test recovery!'); }
+
+    function openSettings() {
+      if (!latestState) return;
+      const c = latestState.settings;
+      document.getElementById('cfg-url').value = c.server_url || '';
+      document.getElementById('cfg-token').value = c.token || '';
+      document.getElementById('cfg-mode').value = c.mode || 'auto';
+      document.getElementById('cfg-autostart').checked = !!c.auto_start;
+      const opts = `<option value="">System Default</option>` + (latestState.printers || []).map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.state)})</option>`).join('');
+      document.getElementById('cfg-bw').innerHTML = opts;
+      document.getElementById('cfg-color').innerHTML = opts;
+      document.getElementById('cfg-bw').value = c.bw_printer || '';
+      document.getElementById('cfg-color').value = c.color_printer || '';
+      document.getElementById('settings-modal').style.display = 'flex';
+    }
+
+    async function saveSettings() {
+      await api('/api/settings', {
+        server_url: document.getElementById('cfg-url').value.trim(),
+        token: document.getElementById('cfg-token').value.trim(),
+        mode: document.getElementById('cfg-mode').value,
+        bw_printer: document.getElementById('cfg-bw').value,
+        color_printer: document.getElementById('cfg-color').value,
+        auto_start: document.getElementById('cfg-autostart').checked
+      });
+      document.getElementById('settings-modal').style.display = 'none';
+      refreshState();
+    }
+
+    refreshState();
+    setInterval(refreshState, 1200);
+  </script>
+</body>
+</html>
+"""
+
+
+def set_windows_autostart(enabled):
+    """Registers or removes Windows HKCU Run startup entry when running on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        exe_cmd = f'"{sys.executable}"' if getattr(sys, "frozen", False) else f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}"'
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, "PrinterOfAsAgent", 0, winreg.REG_SZ, exe_cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, "PrinterOfAsAgent")
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
+def create_ui_server(controller, host="127.0.0.1", port=8765):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send_json(self, obj, code=200):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self):
+            ln = int(self.headers.get("Content-Length", 0) or 0)
+            raw = self.rfile.read(ln) if ln > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            if self.path == "/" or self.path.startswith("/?"):
+                body = DASHBOARD_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/state":
+                self._send_json(controller.get_dashboard_state())
+            else:
+                self._send_json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            data = self._read_json()
+            if self.path == "/api/settings":
+                if data.pop("clear_pause", False):
+                    controller.auto_paused_reason = ""
+                updated = controller.store.update_settings(data)
+                if "auto_start" in data:
+                    set_windows_autostart(bool(data["auto_start"]))
+                self._send_json({"ok": True, "settings": updated})
+            elif self.path == "/api/print-now":
+                controller.print_now(data.get("job_id"))
+                self._send_json({"ok": True})
+            elif self.path == "/api/recover":
+                ok, msg = controller.retry_fault_job(
+                    data.get("job_id"),
+                    start_page=data.get("start_page", 1),
+                    override_printer=data.get("override_printer"),
+                )
+                self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+            elif self.path == "/api/reschedule":
+                ok, msg = controller.reschedule_job(
+                    data.get("job_id"),
+                    priority=data.get("priority", "keep"),
+                    reason=data.get("reason", "Operator rescheduled"),
+                )
+                self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+            elif self.path == "/api/test-print":
+                controller.run_diagnostic_print()
+                self._send_json({"ok": True})
+            elif self.path == "/api/simulate-jam":
+                controller.inject_fault_once = True
+                controller.add_log("Fault injection armed: next print job will simulate a Paper Jam.", "WARN")
+                self._send_json({"ok": True})
+            else:
+                self._send_json({"error": "not found"}, 404)
+
+    return ThreadingHTTPServer((host, port), Handler)

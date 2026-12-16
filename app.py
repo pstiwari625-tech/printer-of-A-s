@@ -19,7 +19,9 @@ import time
 import random
 from collections import OrderedDict
 from io import BytesIO
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 from flask import (Flask, abort, g, jsonify, redirect, render_template_string,
                    request, send_file, url_for)
@@ -141,7 +143,7 @@ def supabase_request(endpoint, method="GET", data=None):
         return None
 
 
-_WA_EXTENDED_COLS = ("wa_phone", "wa_notified", "items_json")
+_WA_EXTENDED_COLS = ("wa_phone", "wa_notified", "items_json", "completed_at")
 
 
 def supabase_sync_job(job_dict):
@@ -315,6 +317,8 @@ def init_db():
             con.execute("ALTER TABLE jobs ADD COLUMN pages_per_sheet INTEGER DEFAULT 1")
         if "paper_quality" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN paper_quality TEXT DEFAULT 'normal'")
+        if "completed_at" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN completed_at TEXT DEFAULT ''")
     con.close()
 
 
@@ -341,15 +345,16 @@ def _upsert_local_job_from_supa(con, sj):
     orientation = sj.get("orientation") or (_row_val(existing, "orientation", "portrait") if existing else "portrait")
     pages_per_sheet = int(sj.get("pages_per_sheet") or (_row_val(existing, "pages_per_sheet", 1) if existing else 1))
     paper_quality = sj.get("paper_quality") or (_row_val(existing, "paper_quality", "normal") if existing else "normal")
+    completed_at = sj.get("completed_at") or (_row_val(existing, "completed_at", "") if existing else "")
     con.execute("""INSERT OR REPLACE INTO jobs
-        (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset, wa_phone, wa_notified, items_json, paper_size, orientation, pages_per_sheet, paper_quality)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset, wa_phone, wa_notified, items_json, paper_size, orientation, pages_per_sheet, paper_quality, completed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (sj["id"], sj.get("filename", "document.pdf"), sj.get("stored", f"{sj['id']}.pdf"),
          int(sj.get("pages", 1)), int(sj.get("copies", 1)), sj.get("color", "bw"),
          1 if sj.get("duplex") else 0, float(sj.get("amount", 2.0)), sj.get("status", "queued"),
          sj.get("created", ""), sj.get("notes", ""), sj.get("utr_number", ""),
          int(sj.get("reserved_paise_offset", 0)), wa_phone, wa_notified, items_json,
-         paper_size, orientation, pages_per_sheet, paper_quality)
+         paper_size, orientation, pages_per_sheet, paper_quality, completed_at)
     )
 
 
@@ -3301,7 +3306,7 @@ def _rebuild_job_from_items(job_id, items):
     if not row:
         raise ValueError("Job not found")
 
-    merged_path = os.path.join(UPLOADS, row["stored"])
+    merged_path = os.path.join(UPLOADS, _row_val(row, "stored", "") or f"{job_id}.pdf")
     writer = PdfWriter()
     valid_items = []
     for it in items:
@@ -4298,7 +4303,7 @@ def move_job_item_api(job_id, item_id):
 @app.get("/job/<job_id>/preview")
 def job_preview(job_id):
     j = get_job(job_id)
-    file_path = os.path.join(UPLOADS, j["stored"])
+    file_path = os.path.join(UPLOADS, _row_val(j, "stored", "") or f"{job_id}.pdf")
     if not os.path.exists(file_path):
         supabase_download_pdf(job_id, file_path)
     if not os.path.exists(file_path):
@@ -4559,6 +4564,18 @@ def queue():
         <a href="/" class="btn-secondary">+ Upload Files</a>
       </div>
 
+      {% set active_alert = namespace(station=None) %}
+      {% for st in station_alerts %}
+        {% if st.get('printer_state') in ('paper_jam', 'paper_out', 'offline', 'paused_jam', 'error') %}
+          {% set active_alert.station = st %}
+        {% endif %}
+      {% endfor %}
+      {% if active_alert.station %}
+      <div style="margin-bottom: 16px; padding: 12px 16px; border-radius: 10px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #FCD34D; font-size: 13.5px; font-weight: 600;">
+        ⚠️ Shop Printer Notice ({{ active_alert.station.get('pc_name', 'Counter PC') }}): {{ active_alert.station.get('detail') or 'Printer paused temporarily — operator is resolving and printing will resume shortly.' }}
+      </div>
+      {% endif %}
+
       {% if your_job %}
         {% if your_pos %}
           <div class="user-queue-banner {% if your_job['status'] == 'printing' %}printing{% else %}queued{% endif %}">
@@ -4703,7 +4720,8 @@ def queue():
     """, all_rows=all_rows, active_rows=active_rows, queue_map=queue_map, just=just, your_job=your_job, your_pos=your_pos,
        your_wa_phone=(_row_val(your_job, "wa_phone", "") if your_job else ""),
        your_is_tg=(_is_tg_channel(_row_val(your_job, "wa_phone", "")) if your_job else False),
-       wa_bot_number=WHATSAPP_BOT_NUMBER, tg_bot_username=TELEGRAM_BOT_USERNAME)
+       wa_bot_number=WHATSAPP_BOT_NUMBER, tg_bot_username=TELEGRAM_BOT_USERNAME,
+       station_alerts=_get_active_station_alerts())
 
 
 # ---------- Informational & Compliance Pages ----------
@@ -5142,6 +5160,104 @@ def pwa_manifest():
 
 
 _LAST_SUPA_SYNC = 0.0
+_WORKER_STATIONS = {}
+_WORKER_LOCK = threading.Lock()
+
+
+def _get_active_station_alerts():
+    now = time.time()
+    with _WORKER_LOCK:
+        return [dict(v) for v in _WORKER_STATIONS.values() if now - v.get("last_seen", 0) < 45]
+
+
+def _ist_date_from_iso(iso_str):
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST_TZ).strftime("%Y-%m-%d")
+    except Exception:
+        return str(iso_str)[:10]
+
+
+def compute_today_print_stats(con):
+    """Computes IST today's printed pages, sheets, job count, and revenue."""
+    today_ist = datetime.now(IST_TZ).strftime("%Y-%m-%d")
+    rows = con.execute(
+        "SELECT id, pages, copies, color, duplex, amount, created, completed_at FROM jobs WHERE status='done'"
+    ).fetchall()
+    seen = {r["id"]: dict(r) for r in rows}
+
+    if SUPABASE_URL:
+        try:
+            supa_done = supabase_request("jobs?status=eq.done&select=id,pages,copies,color,duplex,amount,created&order=created.desc&limit=250")
+            if supa_done:
+                for sj in supa_done:
+                    if sj["id"] not in seen:
+                        seen[sj["id"]] = sj
+        except Exception:
+            pass
+
+    pages_today = 0
+    sheets_today = 0
+    bw_pages_today = 0
+    color_pages_today = 0
+    jobs_done_today = 0
+    revenue_today = 0.0
+
+    for j in seen.values():
+        ts = j.get("completed_at") or j.get("created") or ""
+        if _ist_date_from_iso(ts) != today_ist:
+            continue
+        p = int(j.get("pages") or 1)
+        c = int(j.get("copies") or 1)
+        total_p = p * c
+        is_dup = bool(j.get("duplex"))
+        pps = max(1, int(j.get("pages_per_sheet") or 1))
+        eff_pages = (total_p + pps - 1) // pps
+        sheets = (eff_pages + 1) // 2 if is_dup else eff_pages
+
+        jobs_done_today += 1
+        pages_today += total_p
+        sheets_today += sheets
+        if (j.get("color") or "bw") == "color":
+            color_pages_today += total_p
+        else:
+            bw_pages_today += total_p
+        revenue_today += float(j.get("amount") or 0.0)
+
+    return {
+        "date_ist": today_ist,
+        "pages_today": pages_today,
+        "sheets_today": sheets_today,
+        "bw_pages_today": bw_pages_today,
+        "color_pages_today": color_pages_today,
+        "jobs_done_today": jobs_done_today,
+        "revenue_today": round(revenue_today, 2),
+    }
+
+
+def _serialize_worker_job(row):
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "filename": row["filename"],
+        "pages": int(row["pages"]),
+        "copies": int(row["copies"]),
+        "color": row["color"],
+        "duplex": bool(row["duplex"]),
+        "status": row["status"],
+        "amount": float(row["amount"]),
+        "created": row["created"],
+        "paper_size": row["paper_size"] if "paper_size" in keys and row["paper_size"] else "A4",
+        "orientation": row["orientation"] if "orientation" in keys and row["orientation"] else "portrait",
+        "pages_per_sheet": int(row["pages_per_sheet"]) if "pages_per_sheet" in keys and row["pages_per_sheet"] else 1,
+        "paper_quality": row["paper_quality"] if "paper_quality" in keys and row["paper_quality"] else "normal",
+        "notes": row["notes"] if "notes" in keys and row["notes"] else "",
+        "file_url": f"/api/job/{row['id']}/file?token={PI_TOKEN}"
+    }
 
 def sync_supabase_queue(con, force=False):
     global _LAST_SUPA_SYNC
@@ -5184,33 +5300,97 @@ def next_job():
         if SUPABASE_URL:
             supabase_request(f"jobs?id=eq.{row['id']}", method="PATCH", data={"status": "printing"})
 
-    file_url = f"/api/job/{row['id']}/file?token={PI_TOKEN}"
-    return jsonify(job={
-        "id": row["id"],
-        "filename": row["filename"],
-        "pages": row["pages"],
-        "copies": row["copies"],
-        "color": row["color"],
-        "duplex": bool(row["duplex"]),
-        "paper_size": row["paper_size"] if "paper_size" in row.keys() and row["paper_size"] else "A4",
-        "orientation": row["orientation"] if "orientation" in row.keys() and row["orientation"] else "portrait",
-        "pages_per_sheet": row["pages_per_sheet"] if "pages_per_sheet" in row.keys() and row["pages_per_sheet"] else 1,
-        "paper_quality": row["paper_quality"] if "paper_quality" in row.keys() and row["paper_quality"] else "normal",
-        "notes": row["notes"] if "notes" in row.keys() else "",
-        "file_url": file_url
-    })
+    return jsonify(job=_serialize_worker_job(row))
+
+
+@app.post("/api/job/<job_id>/claim")
+def claim_job_api(job_id):
+    """Explicitly claims a specific queued/printing job for immediate PC or kiosk printing."""
+    require_pi()
+    con = get_db()
+    sync_supabase_queue(con, force=True)
+    row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not row:
+        return jsonify(ok=False, error="Job not found"), 404
+    if row["status"] == "done":
+        return jsonify(ok=False, error="Job already completed"), 400
+    with con:
+        con.execute("UPDATE jobs SET status='printing' WHERE id=?", (job_id,))
+    supabase_patch_job(job_id, {"status": "printing"})
+    row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    return jsonify(ok=True, job=_serialize_worker_job(row))
+
+
+@app.post("/api/job/<job_id>/reschedule")
+def reschedule_job_api(job_id):
+    """Reschedules an interrupted/jammed/failed job back to 'queued' without deleting files."""
+    require_pi()
+    data = request.get_json(silent=True) or {}
+    reason = str(data.get("reason") or "Rescheduled by operator").strip()[:120]
+    priority = str(data.get("priority") or "keep").strip().lower()
+
+    j = get_job(job_id)
+    if j["status"] == "done":
+        return jsonify(ok=False, error="Completed jobs cannot be rescheduled."), 400
+
+    con = get_db()
+    new_created = datetime.now(timezone.utc).isoformat(timespec="seconds") if priority == "back" else j["created"]
+    old_notes = _row_val(j, "notes", "")
+    tag = f"[Rescheduled: {reason}]"
+    new_notes = old_notes if tag in old_notes else (f"{old_notes} · {tag}".strip(" ·"))
+
+    with con:
+        con.execute(
+            "UPDATE jobs SET status='queued', created=?, notes=? WHERE id=?",
+            (new_created, new_notes, job_id)
+        )
+    supabase_patch_job(job_id, {"status": "queued", "created": new_created, "notes": new_notes})
+    return jsonify(ok=True, id=job_id, status="queued", priority=priority)
+
+
+@app.post("/api/worker/heartbeat")
+def worker_heartbeat_api():
+    """Receives live PC print agent status, connected printers, and jam/error telemetry."""
+    require_pi()
+    data = request.get_json(silent=True) or {}
+    station_id = str(data.get("station_id") or "pc-main")[:64]
+    entry = {
+        "station_id": station_id,
+        "pc_name": str(data.get("pc_name") or station_id)[:64],
+        "printer_state": str(data.get("printer_state") or "ready")[:32],
+        "active_printer": str(data.get("active_printer") or "")[:120],
+        "printers": data.get("printers") if isinstance(data.get("printers"), list) else [],
+        "detail": str(data.get("detail") or "")[:180],
+        "active_job_id": str(data.get("active_job_id") or "")[:32],
+        "last_seen": time.time(),
+    }
+    with _WORKER_LOCK:
+        _WORKER_STATIONS[station_id] = entry
+    return jsonify(ok=True)
+
+
+@app.get("/api/worker/stats")
+def worker_stats_api():
+    """Returns IST today's printed page counts, jobs done, and active station telemetry."""
+    require_pi()
+    con = get_db()
+    return jsonify(ok=True, stats=compute_today_print_stats(con), stations=_get_active_station_alerts())
 
 
 @app.get("/api/kiosk/queue")
 def kiosk_queue():
-    """Returns currently queued and printing jobs for the live kiosk monitor."""
+    """Returns currently queued and printing jobs with full print specs & today stats."""
     require_pi()
     con = get_db()
     sync_supabase_queue(con)
-    rows = con.execute("""SELECT id, filename, pages, copies, color, duplex, status, amount, created 
-                          FROM jobs WHERE status IN ('queued', 'printing') 
+    rows = con.execute("""SELECT * FROM jobs WHERE status IN ('queued', 'printing') 
                           ORDER BY CASE WHEN status='printing' THEN 0 ELSE 1 END, created ASC LIMIT 50""").fetchall()
-    return jsonify(ok=True, jobs=[dict(r) for r in rows])
+    return jsonify(
+        ok=True,
+        jobs=[_serialize_worker_job(r) for r in rows],
+        today_stats=compute_today_print_stats(con),
+        stations=_get_active_station_alerts()
+    )
 
 
 def generate_diagnostic_pdf():
@@ -5306,7 +5486,7 @@ def kiosk_diagnostic_pdf():
 def job_file(job_id):
     require_pi()
     j = get_job(job_id)
-    file_path = os.path.join(UPLOADS, j["stored"])
+    file_path = os.path.join(UPLOADS, _row_val(j, "stored", "") or f"{job_id}.pdf")
     if not os.path.exists(file_path):
         supabase_download_pdf(job_id, file_path)
     if not os.path.exists(file_path):
@@ -5322,10 +5502,14 @@ def job_status(job_id):
         abort(400)
     j = get_job(job_id)
     con = get_db()
+    completed_at = datetime.now(timezone.utc).isoformat(timespec="seconds") if status == "done" else ""
     with con:
-        con.execute("UPDATE jobs SET status=? WHERE id=?", (status, job_id))
+        con.execute("UPDATE jobs SET status=?, completed_at=? WHERE id=?", (status, completed_at, job_id))
     if SUPABASE_URL:
-        supabase_request(f"jobs?id=eq.{job_id}", method="PATCH", data={"status": status})
+        patch = {"status": status}
+        if completed_at:
+            patch["completed_at"] = completed_at
+        supabase_patch_job(job_id, patch)
 
     # Privacy Auto-Purge: once printing is finished, permanently remove local files & Supabase cloud copies
     if status == "done":
@@ -5333,6 +5517,60 @@ def job_status(job_id):
         print(f"[PRIVACY PURGE] Removed merged & itemized files for job {job_id}")
 
     return jsonify(ok=True)
+
+
+@app.get("/download-agent")
+def download_agent_page():
+    """Shopkeeper download & setup page for Printer of A's Windows PC Print Agent."""
+    exe_url = os.environ.get(
+        "AGENT_DOWNLOAD_URL",
+        "https://github.com/pstiwari625-tech/printer-of-A-s/releases/latest/download/PrinterOfAs-Agent.exe"
+    )
+    return render_page("""
+    <div class="content-page-wrap">
+      <a href="/" class="back-nav-link">← Back to Print Kiosk</a>
+      <div class="content-card">
+        <div class="content-badge">Shopkeeper PC Software</div>
+        <h1 class="content-title">Windows Print Shop Agent</h1>
+        <p class="content-sub">Install on any Windows 10/11 shop computer or laptop. Pre-caches cloud jobs locally, auto-prints to any USB/Wi-Fi/LAN printer, detects paper jams live, and counts today's printed pages.</p>
+
+        <div style="display: flex; gap: 12px; flex-wrap: wrap; margin: 24px 0;">
+          <a href="{{ exe_url }}" class="btn-submit" style="width: auto; text-decoration: none; padding: 14px 26px;">
+            ⬇ Download PrinterOfAs-Agent.exe (Windows 64-bit)
+          </a>
+          <a href="/kiosk" class="btn-secondary" style="padding: 14px 20px;">Open Web Kiosk Instead</a>
+        </div>
+
+        <div class="info-card-grid">
+          <div class="info-box">
+            <div class="info-box-title">Universal Printer Support</div>
+            <div class="info-box-desc">Works with HP, Canon, Epson, Brother, Kyocera, and Ricoh drivers without Adobe Reader or browser popups.</div>
+          </div>
+          <div class="info-box">
+            <div class="info-box-title">Jam Detection &amp; Resume</div>
+            <div class="info-box-desc">Monitors Windows Print Spooler live for Paper Jam, Out of Paper, and Offline faults — resume from exact stopped page or reschedule in 1 click.</div>
+          </div>
+          <div class="info-box">
+            <div class="info-box-title">Today's Page Counter</div>
+            <div class="info-box-desc">Live daily breakdown of printed pages, sheets saved via duplex, B&amp;W vs Colour counts, and revenue.</div>
+          </div>
+          <div class="info-box">
+            <div class="info-box-title">B&amp;W + Colour Split Routing</div>
+            <div class="info-box-desc">Automatically route B&amp;W jobs to your laser printer and Colour jobs to your colour ink-tank printer.</div>
+          </div>
+        </div>
+
+        <div class="policy-section" style="margin-top: 28px;">
+          <h2>Quick 3-Step Setup</h2>
+          <ul>
+            <li><strong>Step 1:</strong> Download and double-click <code>PrinterOfAs-Agent.exe</code> on your shop Windows PC.</li>
+            <li><strong>Step 2:</strong> Enter your Server URL (<code>https://printer-of-a-s.onrender.com</code>) and Station Token.</li>
+            <li><strong>Step 3:</strong> Pick your B&amp;W &amp; Colour printers (or test in Virtual Simulator) and toggle <strong>Auto-Print ON</strong>.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+    """, exe_url=exe_url)
 
 
 @app.get("/kiosk")

@@ -1,0 +1,392 @@
+"""Core background orchestrator for the Windows Print Shop Agent."""
+
+import os
+import json
+import time
+import threading
+import urllib.request
+import urllib.error
+from collections import deque
+
+from desktop_agent.pdf_processor import prepare_printable_pdf
+from desktop_agent import spooler_win
+
+
+class PrintAgentController:
+    """Coordinates cloud queue polling, local PDF pre-fetch caching, spooling, and jam recovery."""
+
+    def __init__(self, store):
+        self.store = store
+        self._stop_event = threading.Event()
+        self._work_lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        self.logs = deque(maxlen=120)
+
+        self.connected = False
+        self.last_sync_error = ""
+        self.cloud_today_stats = {}
+        self.active_job_ui = None
+        self.next_job_ui = None
+        self.fault_job = None
+        self.auto_paused_reason = ""
+        self.inject_fault_once = False
+        self._threads_started = False
+
+        # Recover any job left interrupted in 'printing' from an unexpected power cut/crash
+        for cj in self.store.get_active_cached_jobs():
+            if cj["status"] == "printing":
+                self.store.mark_job_fault(
+                    cj["id"],
+                    "interrupted",
+                    "Previous print was interrupted (PC restarted or closed). Resume or reschedule below.",
+                    cj.get("last_printed_page", 0),
+                )
+            if cj["status"] in ("printing", "paused_error"):
+                self.fault_job = self.store.get_cached_job(cj["id"])
+                self.auto_paused_reason = "Interrupted job waiting for operator recovery"
+
+        self.add_log("Shop Print Agent initialized.", "INFO")
+
+    def add_log(self, msg, level="INFO"):
+        ts = time.strftime("%H:%M:%S")
+        with self._log_lock:
+            self.logs.appendleft({"time": ts, "level": level, "msg": msg})
+
+    def _api_json(self, path, method="GET", data=None, timeout=12):
+        cfg = self.store.get_settings()
+        base = cfg["server_url"].rstrip("/")
+        url = f"{base}{path}"
+        headers = {
+            "Authorization": f"Bearer {cfg['token']}",
+            "Content-Type": "application/json",
+            "User-Agent": "PrinterOfAs-WinAgent/1.0",
+        }
+        body = json.dumps(data).encode("utf-8") if data is not None else None
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            txt = resp.read().decode("utf-8")
+            return json.loads(txt) if txt else {}
+
+    def _download_pdf(self, rel_or_abs_url, dest_path):
+        cfg = self.store.get_settings()
+        base = cfg["server_url"].rstrip("/")
+        url = f"{base}{rel_or_abs_url}" if rel_or_abs_url.startswith("/") else rel_or_abs_url
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {cfg['token']}",
+                "User-Agent": "PrinterOfAs-WinAgent/1.0",
+            },
+            method="GET",
+        )
+        tmp_path = dest_path + ".part"
+        with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_path, "wb") as f:
+            f.write(resp.read())
+        os.replace(tmp_path, dest_path)
+
+    def start(self):
+        if self._threads_started:
+            return
+        self._threads_started = True
+        threading.Thread(target=self._sync_loop, daemon=True, name="AgentSync").start()
+        threading.Thread(target=self._print_loop, daemon=True, name="AgentPrinter").start()
+        threading.Thread(target=self._heartbeat_loop, daemon=True, name="AgentHeartbeat").start()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def _resolve_target_printer(self, job, override_printer=None):
+        cfg = self.store.get_settings()
+        if cfg.get("mode") == "sim" and not override_printer:
+            return "", True
+        if override_printer:
+            return override_printer, False
+        if (job.get("color") or "bw") == "color" and cfg.get("color_printer"):
+            return cfg["color_printer"], False
+        if cfg.get("bw_printer"):
+            return cfg["bw_printer"], False
+        printers = spooler_win.list_printers()
+        default_p = next((p["name"] for p in printers if p.get("is_default")), "")
+        if not default_p and printers:
+            default_p = printers[0]["name"]
+        return default_p, (not bool(default_p))
+
+    def _sync_once(self):
+        data = self._api_json("/api/kiosk/queue")
+        self.connected = True
+        self.last_sync_error = ""
+        jobs = data.get("jobs", []) if isinstance(data, dict) else []
+        if isinstance(data, dict) and data.get("today_stats"):
+            self.cloud_today_stats = data["today_stats"]
+
+        active_ids = set()
+        for jb in jobs:
+            active_ids.add(jb["id"])
+            self.store.upsert_cloud_job(jb)
+            # Pre-fetch first 5 queued/printing PDFs into local cache automatically
+            if len(active_ids) <= 5:
+                cache_path = self.store.cached_pdf_path(jb["id"])
+                if not os.path.exists(cache_path) or os.path.getsize(cache_path) < 100:
+                    try:
+                        self._download_pdf(jb["file_url"], cache_path)
+                        self.store.set_local_pdf_path(jb["id"], cache_path)
+                        self.add_log(f"Pre-cached #{jb['id']} ({jb['filename']}) locally.", "CACHE")
+                    except Exception as dl_err:
+                        self.add_log(f"Pre-cache failed for #{jb['id']}: {dl_err}", "WARN")
+
+        self.store.prune_missing_active_jobs(active_ids)
+
+        cached = self.store.get_active_cached_jobs()
+        faulted = next((c for c in cached if c["status"] == "paused_error"), None)
+        if faulted:
+            self.fault_job = faulted
+        queued = [c for c in cached if c["status"] == "queued"]
+        self.next_job_ui = queued[0] if queued else None
+
+    def _sync_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                self._sync_once()
+            except Exception as e:
+                self.connected = False
+                self.last_sync_error = str(e)
+            self._stop_event.wait(2.5)
+
+    def _heartbeat_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                cfg = self.store.get_settings()
+                printers = spooler_win.list_printers()
+                p_name = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
+                if cfg.get("mode") == "sim" or not p_name:
+                    p_state, p_detail = "sim", "Virtual Simulator Active"
+                else:
+                    p_state, p_detail = spooler_win.get_printer_health(p_name)
+
+                if self.fault_job:
+                    p_state = self.fault_job.get("error_code") or "paused_jam"
+                    p_detail = self.fault_job.get("error_message") or "Paused for operator recovery"
+                elif self.active_job_ui:
+                    p_state = "printing"
+                    p_detail = f"Printing {self.active_job_ui.get('filename', '')}"
+
+                self._api_json("/api/worker/heartbeat", method="POST", data={
+                    "station_id": cfg.get("station_id"),
+                    "pc_name": cfg.get("pc_name"),
+                    "printer_state": p_state,
+                    "active_printer": p_name,
+                    "printers": [p["name"] for p in printers],
+                    "detail": p_detail,
+                    "active_job_id": (self.active_job_ui or {}).get("id", ""),
+                })
+            except Exception:
+                pass
+            self._stop_event.wait(5.0)
+
+    def _print_loop(self):
+        while not self._stop_event.is_set():
+            cfg = self.store.get_settings()
+            if cfg.get("auto_print") and not self.auto_paused_reason and not self.fault_job:
+                cached = self.store.get_active_cached_jobs()
+                first_queued = next((c for c in cached if c["status"] == "queued"), None)
+                if first_queued:
+                    try:
+                        claimed = self._api_json(f"/api/job/{first_queued['id']}/claim", method="POST")
+                        if claimed and claimed.get("job"):
+                            self._execute_job(claimed["job"], queue_no=1)
+                    except urllib.error.HTTPError as he:
+                        if he.code not in (400, 404):
+                            self.add_log(f"Claim error: {he}", "WARN")
+                    except Exception as e:
+                        self.add_log(f"Auto-print loop error: {e}", "WARN")
+            self._stop_event.wait(1.5)
+
+    def _execute_job(self, job, queue_no=1, start_page=1, end_page=None, override_printer=None):
+        with self._work_lock:
+            job_id = job["id"]
+            src_pdf = self.store.cached_pdf_path(job_id)
+            if not os.path.exists(src_pdf) or os.path.getsize(src_pdf) < 100:
+                self._download_pdf(job.get("file_url", f"/api/job/{job_id}/file?token={self.store.get_settings()['token']}"), src_pdf)
+                self.store.set_local_pdf_path(job_id, src_pdf)
+
+            prep_pdf = os.path.join(self.store.cache_dir, f"{job_id}_prepared.pdf")
+            final_pdf, logical_pages = prepare_printable_pdf(
+                src_pdf,
+                prep_pdf,
+                start_page=start_page,
+                end_page=end_page,
+                pages_per_sheet=job.get("pages_per_sheet", 1),
+                paper_size=job.get("paper_size", "A4"),
+                orientation=job.get("orientation", "portrait"),
+            )
+
+            target_printer, is_sim = self._resolve_target_printer(job, override_printer=override_printer)
+            printer_label = "Virtual Simulator" if is_sim else target_printer
+
+            self.active_job_ui = {
+                "id": job_id,
+                "queue_no": queue_no,
+                "filename": job.get("filename", "Document.pdf"),
+                "pages": int(job.get("pages", 1)),
+                "copies": int(job.get("copies", 1)),
+                "color": job.get("color", "bw"),
+                "duplex": bool(job.get("duplex")),
+                "paper_size": job.get("paper_size", "A4"),
+                "orientation": job.get("orientation", "portrait"),
+                "pages_per_sheet": int(job.get("pages_per_sheet", 1)),
+                "printer": printer_label,
+                "current_page": 0,
+                "total_pages": logical_pages,
+                "stage": f"Spooling to {printer_label}...",
+            }
+            self.add_log(f"Printing #{job_id}: {job['filename']} on {printer_label}", "PRINT")
+
+            def _on_prog(cur_p, tot_p, msg):
+                if self.active_job_ui and self.active_job_ui["id"] == job_id:
+                    self.active_job_ui["current_page"] = cur_p
+                    self.active_job_ui["total_pages"] = tot_p
+                    self.active_job_ui["stage"] = msg
+
+            def _fault_check():
+                if self.inject_fault_once:
+                    self.inject_fault_once = False
+                    return True
+                return False
+
+            res = spooler_win.print_pdf_with_monitor(
+                pdf_path=final_pdf,
+                job_id=job_id,
+                printer_name=target_printer,
+                copies=int(job.get("copies", 1)),
+                color=job.get("color", "bw"),
+                duplex=bool(job.get("duplex")),
+                paper_size=job.get("paper_size", "A4"),
+                orientation=job.get("orientation", "portrait"),
+                is_sim=is_sim,
+                on_progress=_on_prog,
+                fault_injector=_fault_check,
+            )
+
+            if res["ok"]:
+                try:
+                    self._api_json(f"/api/job/{job_id}/status", method="POST", data={"status": "done"})
+                except Exception as e:
+                    self.add_log(f"Warning: cloud status update failed ({e}), will retry sync", "WARN")
+                total_printed = logical_pages * int(job.get("copies", 1))
+                self.store.record_job_completed(job, total_printed, printer_label)
+                self.fault_job = None
+                self.auto_paused_reason = ""
+                self.add_log(f"Completed #{job_id}: {total_printed} pages printed on {printer_label}.", "DONE")
+            else:
+                abs_last_page = (int(start_page) - 1) + int(res.get("pages_printed") or 0)
+                self.store.mark_job_fault(job_id, res["error_code"], res["message"], abs_last_page)
+                self.fault_job = self.store.get_cached_job(job_id)
+                self.auto_paused_reason = res["message"]
+                self.add_log(f"FAULT on #{job_id}: {res['message']} (stopped at page {abs_last_page})", "ERROR")
+
+            self.active_job_ui = None
+
+    def print_now(self, job_id, override_printer=None):
+        def _runner():
+            try:
+                claimed = self._api_json(f"/api/job/{job_id}/claim", method="POST")
+                if claimed and claimed.get("job"):
+                    self.fault_job = None
+                    self.auto_paused_reason = ""
+                    self._execute_job(claimed["job"], queue_no=1, override_printer=override_printer)
+            except Exception as e:
+                self.add_log(f"Print Now failed for #{job_id}: {e}", "ERROR")
+        threading.Thread(target=_runner, daemon=True).start()
+
+    def retry_fault_job(self, job_id, start_page=1, end_page=None, override_printer=None):
+        cj = self.store.get_cached_job(job_id)
+        if not cj:
+            return False, "Job not found in local cache"
+
+        def _runner():
+            self.store.clear_job_fault(job_id, new_status="printing")
+            self.fault_job = None
+            self.auto_paused_reason = ""
+            job_payload = dict(cj)
+            job_payload["file_url"] = f"/api/job/{job_id}/file?token={self.store.get_settings()['token']}"
+            self._execute_job(
+                job_payload,
+                queue_no=1,
+                start_page=int(start_page or 1),
+                end_page=int(end_page) if end_page else None,
+                override_printer=override_printer or None,
+            )
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return True, "Retrying job"
+
+    def reschedule_job(self, job_id, priority="keep", reason="Operator rescheduled"):
+        try:
+            self._api_json(f"/api/job/{job_id}/reschedule", method="POST", data={"priority": priority, "reason": reason})
+            self.store.clear_job_fault(job_id, new_status="queued")
+            if self.fault_job and self.fault_job["id"] == job_id:
+                self.fault_job = None
+            self.auto_paused_reason = ""
+            self.add_log(f"Rescheduled #{job_id} ({priority} queue position): {reason}", "WARN")
+            return True, "Job rescheduled back to cloud queue"
+        except Exception as e:
+            return False, str(e)
+
+    def run_diagnostic_print(self, override_printer=None):
+        def _runner():
+            try:
+                cfg = self.store.get_settings()
+                diag_path = os.path.join(self.store.cache_dir, "diagnostic_test.pdf")
+                self._download_pdf("/api/kiosk/diagnostic-pdf", diag_path)
+                target_printer, is_sim = self._resolve_target_printer({"color": "color"}, override_printer=override_printer)
+                label = "Virtual Simulator" if is_sim else target_printer
+                self.add_log(f"Running diagnostic print on {label}...", "INFO")
+                res = spooler_win.print_pdf_with_monitor(diag_path, "DIAG", printer_name=target_printer, is_sim=is_sim)
+                if res["ok"]:
+                    self.add_log(f"Diagnostic print passed on {label}.", "DONE")
+                else:
+                    self.add_log(f"Diagnostic print failed: {res['message']}", "ERROR")
+            except Exception as e:
+                self.add_log(f"Diagnostic test error: {e}", "ERROR")
+        threading.Thread(target=_runner, daemon=True).start()
+
+    def get_dashboard_state(self):
+        cfg = self.store.get_settings()
+        local_stats = self.store.get_today_stats()
+        cloud_stats = self.cloud_today_stats or {}
+        # Prefer local accurate history; fall back to cloud today's count if higher (e.g. printed from another station)
+        merged_stats = {
+            "date_ist": local_stats["date_ist"],
+            "pages_today": max(local_stats["pages_today"], int(cloud_stats.get("pages_today", 0))),
+            "sheets_today": max(local_stats["sheets_today"], int(cloud_stats.get("sheets_today", 0))),
+            "bw_pages_today": max(local_stats["bw_pages_today"], int(cloud_stats.get("bw_pages_today", 0))),
+            "color_pages_today": max(local_stats["color_pages_today"], int(cloud_stats.get("color_pages_today", 0))),
+            "jobs_done_today": max(local_stats["jobs_done_today"], int(cloud_stats.get("jobs_done_today", 0))),
+            "revenue_today": max(local_stats["revenue_today"], float(cloud_stats.get("revenue_today", 0.0))),
+            "local_pages_today": local_stats["pages_today"],
+            "recent_history": local_stats["recent_history"],
+        }
+
+        printers = spooler_win.list_printers()
+        bw_p = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
+        if cfg.get("mode") == "sim" or not bw_p:
+            health_state, health_detail = "sim", "Virtual Simulator (No physical printer needed)"
+        else:
+            health_state, health_detail = spooler_win.get_printer_health(bw_p)
+
+        cached = self.store.get_active_cached_jobs()
+        queued = [c for c in cached if c["status"] == "queued"]
+        return {
+            "connected": self.connected,
+            "last_sync_error": self.last_sync_error,
+            "settings": cfg,
+            "printers": printers,
+            "health": {"state": health_state, "detail": health_detail, "printer": bw_p or "Simulator"},
+            "today_stats": merged_stats,
+            "active_job": self.active_job_ui,
+            "next_job": queued[0] if queued else None,
+            "queue": queued,
+            "fault_job": self.fault_job,
+            "auto_paused_reason": self.auto_paused_reason,
+            "logs": list(self.logs),
+        }
