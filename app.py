@@ -5565,6 +5565,35 @@ def _resolve_published_exe_url():
     return found
 
 
+@app.get("/api/agent/version")
+def api_agent_version():
+    """Returns latest Windows agent version and installer download URL for in-app auto-updater."""
+    try:
+        from desktop_agent import __version__ as srv_ver
+    except Exception:
+        srv_ver = "1.0.0"
+    return jsonify(ok=True, version=srv_ver, download_url=_resolve_published_exe_url() or "/download/windows-agent")
+
+
+@app.get("/api/agent/ui")
+def api_agent_ui():
+    """Serves latest desktop UI HTML when server version >= client_version so UI updates need no reinstall."""
+    client_ver = (request.args.get("client_version") or "0.0.0").strip()
+    try:
+        from desktop_agent import __version__ as srv_ver
+        from desktop_agent.local_ui import DASHBOARD_HTML as srv_html
+    except Exception:
+        return ("", 204)
+    def _vt(v):
+        try:
+            return tuple(int(x) for x in v.lstrip("v").split(".")[:3])
+        except Exception:
+            return (0,)
+    if _vt(srv_ver) < _vt(client_ver):
+        return ("", 204)
+    return app.response_class(srv_html, mimetype="text/html; charset=utf-8")
+
+
 @app.get("/download/windows-agent")
 def download_windows_agent_file():
     """Serves published PrinterOfAs-Setup.exe directly, or a self-bootstrapping Windows ZIP if no release exists yet."""

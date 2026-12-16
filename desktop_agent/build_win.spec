@@ -1,20 +1,33 @@
 # PyInstaller spec for PrinterOfAs-Agent.exe (Windows 64-bit)
 import os
+from PyInstaller.utils.hooks import collect_all
 
 ROOT = os.path.dirname(SPECPATH)
 ICON_PATH = os.path.join(SPECPATH, 'app_icon.ico')
 
+extra_datas = []
+extra_binaries = []
+extra_hidden = [
+    'pystray._win32',
+    'PIL._tkinter_finder',
+    'win32timezone',
+    'pypdfium2',
+]
+for pkg in ('pypdfium2', 'pypdfium2_raw'):
+    try:
+        d, b, h = collect_all(pkg)
+        extra_datas += d
+        extra_binaries += b
+        extra_hidden += h
+    except Exception:
+        pass
+
 a = Analysis(
     [os.path.join(SPECPATH, 'main.py')],
     pathex=[ROOT],
-    binaries=[],
-    datas=[],
-    hiddenimports=[
-        'pystray._win32',
-        'PIL._tkinter_finder',
-        'win32timezone',
-        'pypdfium2',
-    ],
+    binaries=extra_binaries,
+    datas=extra_datas,
+    hiddenimports=extra_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -4,12 +4,14 @@
 [Setup]
 AppId={{8D4F3C21-6A9B-4E12-B102-98451234ABCD}
 AppName=Printer of A's Print Agent
-AppVersion=1.0.0
+AppVersion=1.2.0
 AppPublisher=Printer of A's
 AppPublisherURL=https://printer-of-a-s.onrender.com
 DefaultDirName={localappdata}\PrinterOfAs\App
 DefaultGroupName=Printer of A's
 PrivilegesRequired=lowest
+CloseApplications=force
+RestartApplications=no
 OutputDir=..\dist
 OutputBaseFilename=PrinterOfAs-Setup
 Compression=lzma2
@@ -36,3 +38,12 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\PrinterOfAs-Agent.exe"; Description: "Launch Printer of A's Print Agent now"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM PrinterOfAs-Agent.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;

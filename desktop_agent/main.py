@@ -6,8 +6,10 @@ import time
 import shutil
 import socket
 import argparse
+import json
 import threading
 import subprocess
+import urllib.request
 import webbrowser
 
 # Ensure workspace root is on sys.path when invoked directly or bundled
@@ -16,6 +18,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from PIL import Image, ImageDraw
+from desktop_agent import __version__ as AGENT_VERSION
 from desktop_agent.local_store import LocalStore
 from desktop_agent.agent_core import PrintAgentController
 from desktop_agent.local_ui import create_ui_server
@@ -27,6 +30,37 @@ def _is_port_open(host, port):
             return True
     except OSError:
         return False
+
+
+def _running_agent_version(host, port):
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/version", timeout=0.8) as r:
+            return str(json.loads(r.read().decode("utf-8")).get("version") or "")
+    except Exception:
+        return None
+
+
+def _terminate_stale_agent(host, port):
+    try:
+        req = urllib.request.Request(f"http://{host}:{port}/api/shutdown", data=b"{}", method="POST")
+        urllib.request.urlopen(req, timeout=0.8)
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "PrinterOfAs-Agent.exe", "/FI", f"PID ne {os.getpid()}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception:
+            pass
+    for _ in range(30):
+        if not _is_port_open(host, port):
+            return True
+        time.sleep(0.1)
+    return not _is_port_open(host, port)
 
 
 def open_desktop_window(url):
@@ -74,9 +108,12 @@ def main():
 
     url = f"http://127.0.0.1:{args.port}"
     if _is_port_open("127.0.0.1", args.port):
-        if not args.no_browser:
-            open_desktop_window(url)
-        return
+        running_ver = _running_agent_version("127.0.0.1", args.port)
+        if running_ver == AGENT_VERSION:
+            if not args.no_browser:
+                open_desktop_window(url)
+            return
+        _terminate_stale_agent("127.0.0.1", args.port)
 
     store = LocalStore()
     controller = PrintAgentController(store)

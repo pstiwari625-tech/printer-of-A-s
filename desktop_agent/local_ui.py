@@ -3,9 +3,12 @@
 import os
 import sys
 import json
+import time
+import urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import unquote
 
+from desktop_agent import __version__ as AGENT_VERSION
 from desktop_agent import spooler_win
 
 DASHBOARD_HTML = r"""<!doctype html>
@@ -83,34 +86,23 @@ DASHBOARD_HTML = r"""<!doctype html>
     .input-sm { background: #0D0D11; border: 1px solid var(--border); color: #FFFFFF; padding: 7px 10px; border-radius: 8px; width: 70px; font-weight: 700; }
     .select-sm { background: #0D0D11; border: 1px solid var(--border); color: #FFFFFF; padding: 8px 10px; border-radius: 8px; font-size: 13px; }
 
-    /* Tables & Preview */
-    .bottom-grid { display: grid; grid-template-columns: 1.05fr 1.15fr; gap: 16px; align-items: start; }
+    /* Preview Container */
+    .bottom-grid { display: grid; grid-template-columns: 1fr 1.25fr; gap: 16px; align-items: start; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th { text-align: left; color: var(--muted); font-size: 11.5px; text-transform: uppercase; padding: 8px 10px; border-bottom: 1px solid var(--border); }
     td { padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: middle; }
-    .tab-bar { display: flex; gap: 8px; align-items: center; }
-    .tab-btn {
-      border: 1px solid var(--border); background: #101016; color: var(--muted);
-      padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 700; cursor: pointer;
-    }
-    .tab-btn.active { background: rgba(56,189,248,0.16); color: #7DD3FC; border-color: rgba(56,189,248,0.45); }
     .preview-meta {
       display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
-      margin-bottom: 10px; padding: 8px 12px; border-radius: 10px; background: #101016; border: 1px solid var(--border);
+      margin-bottom: 10px; padding: 10px 12px; border-radius: 10px; background: #101016; border: 1px solid var(--border);
       font-size: 12.5px;
     }
     .preview-scroll {
-      height: 580px; overflow-y: auto; background: #09090D; border: 1px solid var(--border);
+      height: 640px; overflow-y: auto; background: #09090D; border: 1px solid var(--border);
       border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 14px;
     }
     .preview-page-card { display: flex; flex-direction: column; gap: 6px; }
     .preview-page-label { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
     .preview-page-img { width: 100%; height: auto; border-radius: 8px; background: #FFFFFF; box-shadow: 0 6px 20px rgba(0,0,0,0.45); display: block; }
-    .log-box { font-family: Consolas, monospace; font-size: 12px; max-height: 440px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
-    .log-line { color: #CBD5E1; }
-    .log-ERROR { color: #FCA5A5; }
-    .log-DONE { color: #6EE7B7; }
-    .log-CACHE { color: #7DD3FC; }
 
     /* Modal */
     .modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.75); backdrop-filter: blur(6px); align-items: center; justify-content: center; z-index: 999; padding: 20px; }
@@ -135,6 +127,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="controls">
+      <button id="btn-update-app" class="btn btn-blue" style="display:none; border-color:#38BDF8;" onclick="triggerAppUpdate()">🔄 Update Available</button>
       <button id="btn-stop-resume" class="btn btn-red" onclick="toggleStopPrinting()">⏹ Stop Printing</button>
       <button id="btn-autoprint" class="btn btn-green" onclick="toggleAutoPrint()">Auto-Print: ON</button>
       <button class="btn btn-blue" onclick="runTestPrint()">Test Print</button>
@@ -247,27 +240,17 @@ DASHBOARD_HTML = r"""<!doctype html>
 
       <div class="panel">
         <div class="panel-title">
-          <div class="tab-bar">
-            <button id="tab-btn-preview" class="tab-btn active" onclick="switchRightTab('preview')">📄 Live PDF Preview</button>
-            <button id="tab-btn-logs" class="tab-btn" onclick="switchRightTab('logs')">📜 Today's History &amp; Logs</button>
-          </div>
-          <button id="btn-preview-follow" class="tab-btn" style="display:none;" onclick="followActivePreview()">↺ Follow Live Job</button>
+          <span>📄 Live Document Preview</span>
+          <button id="btn-preview-follow" class="btn" style="display:none; padding:4px 10px; font-size:11.5px;" onclick="followActivePreview()">↺ Follow Live Job</button>
         </div>
 
-        <div id="tab-preview">
-          <div class="preview-meta" id="preview-meta">
-            <span style="color: var(--muted);">Waiting for an active or queued document to preview...</span>
-          </div>
-          <div class="preview-scroll" id="preview-scroll-box">
-            <div style="color: var(--muted); text-align: center; padding: 80px 20px; font-size: 13.5px;">
-              No active print job yet. As soon as a customer submits a paid PDF, all pages will load here for full scroll preview.
-            </div>
-          </div>
+        <div class="preview-meta" id="preview-meta">
+          <span style="color: var(--muted);">Waiting for a document to print...</span>
         </div>
-
-        <div id="tab-logs" style="display:none;">
-          <div id="today-history-box" style="margin-bottom: 12px; font-size: 12.5px; color: var(--muted);"></div>
-          <div class="log-box" id="log-box"></div>
+        <div class="preview-scroll" id="preview-scroll-box">
+          <div style="color: var(--muted); text-align: center; padding: 100px 20px; font-size: 13.5px;">
+            No active print job yet. As soon as a customer submits a paid PDF (or you run Test Print), every page will appear here for full scrolling.
+          </div>
         </div>
       </div>
     </section>
@@ -301,21 +284,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   <script>
     let latestState = null;
     let lastKnownQueueIds = new Set();
-    let activeRightTab = 'preview';
     let manualPreviewId = null;
     let currentPreviewKey = '';
 
-    function switchRightTab(tab) {
-      activeRightTab = tab;
-      document.getElementById('tab-preview').style.display = tab === 'preview' ? 'block' : 'none';
-      document.getElementById('tab-logs').style.display = tab === 'logs' ? 'block' : 'none';
-      document.getElementById('tab-btn-preview').className = tab === 'preview' ? 'tab-btn active' : 'tab-btn';
-      document.getElementById('tab-btn-logs').className = tab === 'logs' ? 'tab-btn active' : 'tab-btn';
-    }
-
     function previewQueueJob(jobId) {
       manualPreviewId = jobId;
-      switchRightTab('preview');
       if (latestState) renderPreviewPane(latestState);
     }
 
@@ -378,8 +351,23 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById('stat-health-sub').textContent = `${h.printer} — ${h.detail}`;
 
       document.getElementById('conn-sub').textContent = st.connected
-        ? `Connected · ${st.settings.pc_name} (${st.settings.server_url})`
+        ? `Connected · ${st.settings.pc_name} · v${st.app_version || '1.2.0'}`
         : `Offline / Reconnecting: ${st.last_sync_error || 'Check internet'}`;
+
+      const updBtn = document.getElementById('btn-update-app');
+      if (updBtn) {
+        if (st.updating_now) {
+          updBtn.style.display = 'inline-block';
+          updBtn.textContent = '⏳ Updating App...';
+          updBtn.disabled = true;
+        } else if (st.update_info && st.update_info.version) {
+          updBtn.style.display = 'inline-block';
+          updBtn.textContent = `🔄 Update to v${st.update_info.version}`;
+          updBtn.disabled = false;
+        } else {
+          updBtn.style.display = 'none';
+        }
+      }
 
       const autoBtn = document.getElementById('btn-autoprint');
       const setupDone = !!st.settings.setup_completed;
@@ -493,18 +481,6 @@ DASHBOARD_HTML = r"""<!doctype html>
         `).join('');
       }
 
-      // Today's History & Logs
-      const hb = document.getElementById('today-history-box');
-      const rec = s.recent_history || [];
-      hb.innerHTML = rec.length
-        ? rec.slice(0, 5).map(r => `<div>✅ <b>${esc(r.filename)}</b> — ${r.pages_printed}p (${r.sheets_used} sheets) on ${esc(r.printer_name)}</div>`).join('')
-        : 'No completed jobs yet today.';
-
-      const lb = document.getElementById('log-box');
-      lb.innerHTML = (st.logs || []).slice(0, 35).map(l =>
-        `<div class="log-line log-${esc(l.level)}">[${esc(l.time)}] [${esc(l.level)}] ${esc(l.msg)}</div>`
-      ).join('');
-
       renderPreviewPane(st);
     }
 
@@ -572,13 +548,13 @@ DASHBOARD_HTML = r"""<!doctype html>
             html += `
               <div class="preview-page-card">
                 <div class="preview-page-label">Page ${p} of ${info.pages}</div>
-                <img class="preview-page-img" src="/api/preview/${encodeURIComponent(pj.id)}/page/${p}?v=${encodeURIComponent(key)}" loading="lazy" alt="Page ${p}">
+                <img class="preview-page-img" src="/api/preview/${encodeURIComponent(pj.id)}/page/${p}?v=${encodeURIComponent(key)}" alt="Page ${p}">
               </div>
             `;
           }
           boxEl.innerHTML = html;
         } else {
-          boxEl.innerHTML = `<iframe src="/api/preview/${encodeURIComponent(pj.id)}#toolbar=1&view=FitH" style="width:100%; height:550px; border:0; border-radius:8px; background:#111;"></iframe>`;
+          boxEl.innerHTML = `<iframe src="/api/preview/${encodeURIComponent(pj.id)}#toolbar=1&view=FitH" style="width:100%; height:600px; border:0; border-radius:8px; background:#111;"></iframe>`;
         }
       } catch (e) {
         boxEl.innerHTML = `<div style="color: #FCA5A5; text-align: center; padding: 40px 20px;">Could not load PDF preview.</div>`;
@@ -598,6 +574,11 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
     async function resumePrinting() {
       await api('/api/resume-printing', {});
+      refreshState();
+    }
+    async function triggerAppUpdate() {
+      const r = await api('/api/self-update', {});
+      if (r && r.message) alert(r.message);
       refreshState();
     }
 
@@ -692,6 +673,28 @@ def set_windows_autostart(enabled):
         return False
 
 
+def _fetch_live_ui_html(controller):
+    """Fetches newer cloud-hosted UI when online; falls back to bundled DASHBOARD_HTML seamlessly."""
+    cache = getattr(controller, "_live_ui_cache", None)
+    now = time.time()
+    if cache and (now - cache["ts"] < 30):
+        return cache["html"]
+    try:
+        base = (controller.store.get_settings().get("server_url") or "").rstrip("/")
+        if base:
+            url = f"{base}/api/agent/ui?client_version={AGENT_VERSION}"
+            req = urllib.request.Request(url, headers={"User-Agent": "PrinterOfAs-WinAgent/1.2"})
+            with urllib.request.urlopen(req, timeout=1.8) as resp:
+                html = resp.read().decode("utf-8")
+                if "preview-scroll-box" in html and "</html>" in html:
+                    controller._live_ui_cache = {"ts": now, "html": html}
+                    return html
+    except Exception:
+        pass
+    controller._live_ui_cache = {"ts": now, "html": DASHBOARD_HTML}
+    return DASHBOARD_HTML
+
+
 def create_ui_server(controller, host="127.0.0.1", port=8765):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -723,7 +726,9 @@ def create_ui_server(controller, host="127.0.0.1", port=8765):
         def do_GET(self):
             clean_path = self.path.split("?", 1)[0]
             if clean_path == "/":
-                self._send_bytes("text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
+                self._send_bytes("text/html; charset=utf-8", _fetch_live_ui_html(controller).encode("utf-8"))
+            elif clean_path == "/api/version":
+                self._send_json({"ok": True, "version": AGENT_VERSION})
             elif clean_path == "/api/state":
                 self._send_json(controller.get_dashboard_state())
             elif clean_path.startswith("/api/preview/"):
@@ -802,6 +807,17 @@ def create_ui_server(controller, host="127.0.0.1", port=8765):
                 controller.inject_fault_once = True
                 controller.add_log("Fault injection armed: next print job will simulate a Paper Jam.", "WARN")
                 self._send_json({"ok": True})
+            elif self.path == "/api/self-update":
+                ok, msg = controller.trigger_self_update()
+                self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+            elif self.path == "/api/shutdown":
+                self._send_json({"ok": True})
+                import threading
+                def _die():
+                    time.sleep(0.15)
+                    controller.stop()
+                    os._exit(0)
+                threading.Thread(target=_die, daemon=True).start()
             else:
                 self._send_json({"error": "not found"}, 404)
 

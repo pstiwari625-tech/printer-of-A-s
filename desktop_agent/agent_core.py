@@ -1,6 +1,7 @@
 """Core background orchestrator for the Windows Print Shop Agent."""
 
 import os
+import sys
 import json
 import time
 import threading
@@ -8,8 +9,16 @@ import urllib.request
 import urllib.error
 from collections import deque
 
+from desktop_agent import __version__ as AGENT_VERSION
 from desktop_agent.pdf_processor import prepare_printable_pdf
 from desktop_agent import spooler_win
+
+
+def _ver_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v or "0").strip().lstrip("v").split(".")[:3])
+    except Exception:
+        return (0,)
 
 
 class PrintAgentController:
@@ -31,6 +40,9 @@ class PrintAgentController:
         self.operator_pause_requested = bool(self.store.get_settings().get("operator_paused"))
         self.auto_paused_reason = "Printing paused by shopkeeper" if self.operator_pause_requested else ""
         self.inject_fault_once = False
+        self.update_info = None
+        self._last_update_check = 0.0
+        self.updating_now = False
         self._threads_started = False
 
         # Recover any job left interrupted in 'printing' from an unexpected power cut/crash
@@ -146,6 +158,21 @@ class PrintAgentController:
             self.fault_job = faulted
         queued = [c for c in cached if c["status"] == "queued"]
         self.next_job_ui = queued[0] if queued else None
+
+        if time.time() - self._last_update_check > 180:
+            self._last_update_check = time.time()
+            try:
+                v_info = self._api_json("/api/agent/version", timeout=6)
+                latest_v = str(v_info.get("version") or "").strip()
+                if latest_v and _ver_tuple(latest_v) > _ver_tuple(AGENT_VERSION):
+                    self.update_info = {
+                        "version": latest_v,
+                        "url": v_info.get("download_url") or "/download/windows-agent",
+                    }
+                else:
+                    self.update_info = None
+            except Exception:
+                pass
 
     def _sync_loop(self):
         while not self._stop_event.is_set():
@@ -406,7 +433,6 @@ class PrintAgentController:
     def run_diagnostic_print(self, override_printer=None):
         def _runner():
             try:
-                cfg = self.store.get_settings()
                 diag_path = os.path.join(self.store.cache_dir, "diagnostic_test.pdf")
                 self._download_pdf("/api/kiosk/diagnostic-pdf", diag_path)
                 target_printer, is_sim = self._resolve_target_printer({"color": "color"}, override_printer=override_printer)
@@ -415,13 +441,44 @@ class PrintAgentController:
                     return
                 label = "Virtual Simulator" if is_sim else target_printer
                 self.add_log(f"Running diagnostic print on {label}...", "INFO")
-                res = spooler_win.print_pdf_with_monitor(diag_path, "DIAG", printer_name=target_printer, is_sim=is_sim)
+                self.active_job_ui = {
+                    "id": "DIAG",
+                    "queue_no": 0,
+                    "filename": "Diagnostic Test Sheet.pdf",
+                    "pages": 1,
+                    "copies": 1,
+                    "color": "color",
+                    "duplex": False,
+                    "paper_size": "A4",
+                    "orientation": "portrait",
+                    "pages_per_sheet": 1,
+                    "printer": label,
+                    "current_page": 0,
+                    "total_pages": 1,
+                    "stage": f"Test printing on {label}...",
+                }
+                def _diag_prog(cur_p, tot_p, msg):
+                    if self.active_job_ui and self.active_job_ui["id"] == "DIAG":
+                        self.active_job_ui["current_page"] = cur_p
+                        self.active_job_ui["total_pages"] = tot_p
+                        self.active_job_ui["stage"] = msg
+                res = spooler_win.print_pdf_with_monitor(
+                    diag_path,
+                    "DIAG",
+                    printer_name=target_printer,
+                    is_sim=is_sim,
+                    on_progress=_diag_prog,
+                    stop_checker=lambda: self.operator_pause_requested,
+                )
                 if res["ok"]:
                     self.add_log(f"Diagnostic print passed on {label}.", "DONE")
                 else:
-                    self.add_log(f"Diagnostic print failed: {res['message']}", "ERROR")
+                    self.add_log(f"Diagnostic print stopped/failed: {res['message']}", "WARN")
             except Exception as e:
                 self.add_log(f"Diagnostic test error: {e}", "ERROR")
+            finally:
+                if self.active_job_ui and self.active_job_ui.get("id") == "DIAG":
+                    self.active_job_ui = None
         threading.Thread(target=_runner, daemon=True).start()
 
     def _safe_heartbeat(self):
@@ -430,10 +487,40 @@ class PrintAgentController:
         except Exception:
             pass
 
+    def trigger_self_update(self):
+        if sys.platform != "win32":
+            return False, "Auto-update installer runs on Windows PCs"
+        if self.updating_now:
+            return True, "Update already downloading..."
+        self.updating_now = True
+        def _upd():
+            import subprocess, tempfile
+            try:
+                upd_url = (self.update_info or {}).get("url") or "/download/windows-agent"
+                dest = os.path.join(tempfile.gettempdir(), "PrinterOfAs-Setup-Update.exe")
+                self._download_pdf(upd_url, dest)
+                subprocess.Popen(
+                    [dest, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(1.0)
+                self.stop()
+                os._exit(0)
+            except Exception as e:
+                self.add_log(f"Auto-update failed: {e}", "ERROR")
+            finally:
+                self.updating_now = False
+        threading.Thread(target=_upd, daemon=True).start()
+        return True, "Downloading latest installer — app will restart automatically."
+
     def get_preview_pdf_path(self, job_id):
         """Returns cached PDF path for live preview (preferring prepared PDF if active)."""
         if not job_id:
             return None
+        if job_id == "DIAG":
+            diag_path = os.path.join(self.store.cache_dir, "diagnostic_test.pdf")
+            return diag_path if os.path.exists(diag_path) else None
         prep_pdf = os.path.join(self.store.cache_dir, f"{job_id}_prepared.pdf")
         if self.active_job_ui and self.active_job_ui.get("id") == job_id and os.path.exists(prep_pdf):
             return prep_pdf
@@ -489,6 +576,9 @@ class PrintAgentController:
             }
         operator_paused = bool(cfg.get("operator_paused") or self.operator_pause_requested)
         return {
+            "app_version": AGENT_VERSION,
+            "update_info": self.update_info,
+            "updating_now": self.updating_now,
             "connected": self.connected,
             "last_sync_error": self.last_sync_error,
             "settings": cfg,
@@ -502,5 +592,4 @@ class PrintAgentController:
             "fault_job": self.fault_job,
             "operator_paused": operator_paused,
             "auto_paused_reason": self.auto_paused_reason,
-            "logs": list(self.logs),
         }
