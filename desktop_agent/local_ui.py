@@ -195,6 +195,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           <input type="number" id="fault-start-page" class="input-sm" min="1" value="1">
         </label>
         <button class="btn btn-green" onclick="recoverJob('resume')">Resume Range ▶</button>
+        <button class="btn btn-green" onclick="markFaultDone()">✅ Mark Done</button>
         <button class="btn btn-blue" onclick="recoverJob('full')">Reprint Full ↻</button>
         <select id="fault-backup-printer" class="select-sm"></select>
         <button class="btn btn-warn" onclick="recoverJob('switch')">Print on Selected Printer ⇄</button>
@@ -425,7 +426,10 @@ DASHBOARD_HTML = r"""<!doctype html>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
           <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
             <div style="font-size:12.5px; color:#CBD5E1;">${esc(aj.stage)} (${aj.current_page}/${aj.total_pages})</div>
-            <button class="btn btn-red" style="padding:5px 11px; font-size:12px;" onclick="stopPrinting()">⏹ Stop Now</button>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-green" style="padding:5px 11px; font-size:12px;" onclick="markJobDone('${esc(aj.id)}')">✅ Done</button>
+              <button class="btn btn-red" style="padding:5px 11px; font-size:12px;" onclick="stopPrinting()">⏹ Stop Now</button>
+            </div>
           </div>
         `;
       } else {
@@ -576,6 +580,15 @@ DASHBOARD_HTML = r"""<!doctype html>
       await api('/api/resume-printing', {});
       refreshState();
     }
+    async function markJobDone(jobId) {
+      await api('/api/mark-done', {job_id: jobId});
+      refreshState();
+    }
+    async function markFaultDone() {
+      if (!latestState || !latestState.fault_job) return;
+      await api('/api/mark-done', {job_id: latestState.fault_job.id});
+      refreshState();
+    }
     async function triggerAppUpdate() {
       const r = await api('/api/self-update', {});
       if (r && r.message) alert(r.message);
@@ -621,7 +634,12 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById('cfg-token').value = c.token || '';
       document.getElementById('cfg-mode').value = c.mode || 'auto';
       document.getElementById('cfg-autostart').checked = !!c.auto_start;
-      const opts = `<option value="">System Default</option>` + (latestState.printers || []).map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.state)})</option>`).join('');
+      const opts = `<option value="">System Default (Physical Printer Only)</option>` + (latestState.printers || []).map(p => {
+        const tag = p.is_virtual
+          ? ((p.name || '').toLowerCase().includes('pdf') ? ' [Virtual PDF - Silent Save]' : ' [Virtual App - Avoid]')
+          : ` (${esc(p.state)})`;
+        return `<option value="${esc(p.name)}">${esc(p.name)}${tag}</option>`;
+      }).join('');
       document.getElementById('cfg-bw').innerHTML = opts;
       document.getElementById('cfg-color').innerHTML = opts;
       document.getElementById('cfg-bw').value = c.bw_printer || '';
@@ -783,6 +801,9 @@ def create_ui_server(controller, host="127.0.0.1", port=8765):
             elif self.path == "/api/resume-printing":
                 ok, msg = controller.resume_printing()
                 self._send_json({"ok": ok, "message": msg})
+            elif self.path == "/api/mark-done":
+                ok, msg = controller.mark_job_done_manually(data.get("job_id"))
+                self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
             elif self.path == "/api/print-now":
                 controller.print_now(data.get("job_id"))
                 self._send_json({"ok": True})

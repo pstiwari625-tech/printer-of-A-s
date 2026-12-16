@@ -69,6 +69,38 @@ def _decode_win_job_fault(job_status):
     return None, ""
 
 
+VIRTUAL_PRINTER_KEYWORDS = ("microsoft print to pdf", "onenote", "xps document writer", "fax")
+
+
+def is_virtual_printer(name, port=""):
+    """Identifies built-in Windows virtual/document/app printers so they aren't confused with hardware."""
+    low = (name or "").lower()
+    p_low = (port or "").lower()
+    if "portprompt" in p_low or "shrpubw" in p_low:
+        return True
+    return any(k in low for k in VIRTUAL_PRINTER_KEYWORDS)
+
+
+def cancel_printer_jobs(printer_name, doc_title_prefix="PrinterOfAs_"):
+    """Cancels matching spooled print jobs on a Windows printer safely."""
+    if not (IS_WINDOWS and HAS_WIN32 and printer_name):
+        return False
+    try:
+        h = win32print.OpenPrinter(printer_name)
+        try:
+            for jb in win32print.EnumJobs(h, 0, -1, 1):
+                if doc_title_prefix in str(jb.get("pDocument", "")) and jb.get("JobId"):
+                    try:
+                        win32print.SetJob(h, int(jb["JobId"]), 0, None, win32print.JOB_CONTROL_CANCEL)
+                    except Exception:
+                        pass
+            return True
+        finally:
+            win32print.ClosePrinter(h)
+    except Exception:
+        return False
+
+
 def list_printers():
     """Returns a list of installed printers with current health states."""
     if IS_WINDOWS and HAS_WIN32:
@@ -81,13 +113,15 @@ def list_printers():
         flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
         for info in win32print.EnumPrinters(flags, None, 2):
             name = info.get("pPrinterName", "")
+            port = info.get("pPortName", "")
             state, detail = _decode_win_printer_status(int(info.get("Status") or 0))
             printers.append({
                 "name": name,
                 "is_default": name == default_name,
                 "state": state,
                 "detail": detail,
-                "port": info.get("pPortName", ""),
+                "port": port,
+                "is_virtual": is_virtual_printer(name, port),
             })
         return printers
 
@@ -173,6 +207,7 @@ def print_pdf_with_monitor(
     on_progress=None,
     fault_injector=None,
     stop_checker=None,
+    done_checker=None,
 ):
     """Spools PDF to Windows printer (or simulator) and monitors Spooler for jam/failure.
 
@@ -186,6 +221,8 @@ def print_pdf_with_monitor(
     # Simulator / No Physical Printer Path (also allows testing paper jams & operator stop safely!)
     if is_sim or not printer_name or (IS_WINDOWS and not HAS_WIN32):
         for p_idx in range(1, total_pages + 1):
+            if done_checker and done_checker():
+                return {"ok": True, "error_code": "", "message": "Manually marked Done by operator", "pages_printed": total_pages}
             if stop_checker and stop_checker():
                 return {
                     "ok": False,
@@ -202,8 +239,10 @@ def print_pdf_with_monitor(
                 }
             if on_progress:
                 on_progress(p_idx, total_pages, f"Simulating page {p_idx} of {total_pages}...")
-            # Sleep in short slices so clicking Stop interrupts promptly
+            # Sleep in short slices so clicking Stop or Done interrupts promptly
             for _ in range(9):
+                if done_checker and done_checker():
+                    return {"ok": True, "error_code": "", "message": "Manually marked Done by operator", "pages_printed": total_pages}
                 if stop_checker and stop_checker():
                     return {
                         "ok": False,
@@ -228,6 +267,7 @@ def print_pdf_with_monitor(
             on_progress=on_progress,
             fault_injector=fault_injector,
             stop_checker=stop_checker,
+            done_checker=done_checker,
         )
 
     # macOS / Linux CUPS fallback
@@ -244,8 +284,30 @@ def print_pdf_with_monitor(
         return {"ok": False, "error_code": "cups_error", "message": str(e), "pages_printed": 0}
 
 
-def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, paper_size, orientation, on_progress, fault_injector, stop_checker=None):
+def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, paper_size, orientation, on_progress, fault_injector, stop_checker=None, done_checker=None):
     """Renders 300 DPI pages directly to Windows GDI Device Context and monitors Win32 Spooler."""
+    low_name = (printer_name or "").lower()
+    if "onenote" in low_name or low_name == "fax":
+        return {
+            "ok": False,
+            "error_code": "virtual_printer",
+            "message": f"'{printer_name}' is a virtual app printer (not for paper). Select a physical printer or Virtual Simulator in Settings.",
+            "pages_printed": 0,
+        }
+
+    is_pdf_file_printer = ("microsoft print to pdf" in low_name) or ("xps document writer" in low_name)
+    silent_out_file = None
+    if is_pdf_file_printer:
+        out_dir = os.path.join(os.path.expanduser("~"), "Documents", "PrinterOfAs_Printed")
+        os.makedirs(out_dir, exist_ok=True)
+        ext = "xps" if "xps" in low_name else "pdf"
+        silent_out_file = os.path.join(out_dir, f"{job_id}.{ext}")
+        if os.path.exists(silent_out_file):
+            try:
+                os.unlink(silent_out_file)
+            except Exception:
+                pass
+
     doc_title = f"PrinterOfAs_{job_id}"
     h_printer = win32print.OpenPrinter(printer_name)
     pdf_doc = pdfium.PdfDocument(pdf_path)
@@ -276,8 +338,15 @@ def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, pa
         try:
             printable_w = hdc.GetDeviceCaps(win32con.HORZRES)
             printable_h = hdc.GetDeviceCaps(win32con.VERTRES)
-            hdc.StartDoc(doc_title)
+            if silent_out_file:
+                # Passing 2nd arg (lpszOutput) makes Microsoft Print to PDF save silently with NO Save As popup!
+                hdc.StartDoc(doc_title, silent_out_file)
+            else:
+                hdc.StartDoc(doc_title)
             for idx in range(total_pages):
+                if done_checker and done_checker():
+                    hdc.AbortDoc()
+                    return {"ok": True, "error_code": "", "message": "Manually marked Done by operator", "pages_printed": total_pages}
                 if stop_checker and stop_checker():
                     hdc.AbortDoc()
                     return {
@@ -320,6 +389,11 @@ def _print_windows_gdi(pdf_path, job_id, printer_name, copies, color, duplex, pa
             on_progress(total_pages, total_pages, "Waiting for hardware print completion...")
         deadline = time.time() + max(60, total_pages * copies * 10)
         while time.time() < deadline:
+            if done_checker and done_checker():
+                cancel_printer_jobs(printer_name, doc_title)
+                return {"ok": True, "error_code": "", "message": "Manually marked Done by operator", "pages_printed": total_pages}
+            if silent_out_file and os.path.exists(silent_out_file) and os.path.getsize(silent_out_file) > 100:
+                return {"ok": True, "error_code": "", "message": f"Saved silently to {silent_out_file}", "pages_printed": total_pages}
             if stop_checker and stop_checker():
                 try:
                     jobs = win32print.EnumJobs(h_printer, 0, -1, 1)

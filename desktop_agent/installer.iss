@@ -4,7 +4,7 @@
 [Setup]
 AppId={{8D4F3C21-6A9B-4E12-B102-98451234ABCD}
 AppName=Printer of A's Print Agent
-AppVersion=1.2.0
+AppVersion=1.2.1
 AppPublisher=Printer of A's
 AppPublisherURL=https://printer-of-a-s.onrender.com
 DefaultDirName={localappdata}\PrinterOfAs\App

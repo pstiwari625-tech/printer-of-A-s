@@ -43,6 +43,7 @@ class PrintAgentController:
         self.update_info = None
         self._last_update_check = 0.0
         self.updating_now = False
+        self.manual_done_ids = set()
         self._threads_started = False
 
         # Recover any job left interrupted in 'printing' from an unexpected power cut/crash
@@ -108,6 +109,13 @@ class PrintAgentController:
     def stop(self):
         self._stop_event.set()
 
+    def _pick_first_physical_printer(self, printers):
+        physical = [p for p in printers if not p.get("is_virtual") and not spooler_win.is_virtual_printer(p.get("name"), p.get("port", ""))]
+        default_p = next((p["name"] for p in physical if p.get("is_default")), "")
+        if not default_p and physical:
+            default_p = physical[0]["name"]
+        return default_p
+
     def _resolve_target_printer(self, job, override_printer=None):
         cfg = self.store.get_settings()
         if override_printer:
@@ -122,9 +130,8 @@ class PrintAgentController:
             return cfg["color_printer"], False
         if cfg.get("bw_printer") in installed_names:
             return cfg["bw_printer"], False
-        default_p = next((p["name"] for p in printers if p.get("is_default")), "")
-        if not default_p and printers:
-            default_p = printers[0]["name"]
+        # Never auto-pick Microsoft Print to PDF / OneNote / Fax when using System Default!
+        default_p = self._pick_first_physical_printer(printers)
         return (default_p or None), False
 
     def _sync_once(self):
@@ -186,7 +193,7 @@ class PrintAgentController:
     def _send_heartbeat_once(self):
         cfg = self.store.get_settings()
         printers = spooler_win.list_printers()
-        p_name = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
+        p_name = cfg.get("bw_printer") or self._pick_first_physical_printer(printers)
         if cfg.get("mode") == "sim":
             p_state, p_detail = "sim", "Virtual Simulator Active"
         elif not cfg.get("setup_completed"):
@@ -356,7 +363,13 @@ class PrintAgentController:
                 on_progress=_on_prog,
                 fault_injector=_fault_check,
                 stop_checker=lambda: self.operator_pause_requested,
+                done_checker=lambda jid=job_id: jid in self.manual_done_ids,
             )
+
+            if job_id in self.manual_done_ids:
+                self.manual_done_ids.discard(job_id)
+                self.active_job_ui = None
+                return
 
             if res["ok"]:
                 try:
@@ -469,7 +482,9 @@ class PrintAgentController:
                     is_sim=is_sim,
                     on_progress=_diag_prog,
                     stop_checker=lambda: self.operator_pause_requested,
+                    done_checker=lambda: "DIAG" in self.manual_done_ids,
                 )
+                self.manual_done_ids.discard("DIAG")
                 if res["ok"]:
                     self.add_log(f"Diagnostic print passed on {label}.", "DONE")
                 else:
@@ -486,6 +501,53 @@ class PrintAgentController:
             self._send_heartbeat_once()
         except Exception:
             pass
+
+    def mark_job_done_manually(self, job_id):
+        """Manually marks an ongoing or faulted/paused job Done immediately in case of spooler/printer mishap."""
+        if not job_id:
+            return False, "Missing job_id"
+        self.manual_done_ids.add(job_id)
+
+        job_meta = None
+        printer_label = "Manual Operator Done"
+        if self.active_job_ui and self.active_job_ui.get("id") == job_id:
+            job_meta = dict(self.active_job_ui)
+            printer_label = job_meta.get("printer") or printer_label
+        elif self.fault_job and self.fault_job.get("id") == job_id:
+            job_meta = dict(self.fault_job)
+        else:
+            cj = self.store.get_cached_job(job_id)
+            if cj:
+                job_meta = dict(cj)
+
+        cfg = self.store.get_settings()
+        target_p = (job_meta or {}).get("printer") or cfg.get("bw_printer") or ""
+        if target_p and target_p != "Virtual Simulator":
+            spooler_win.cancel_printer_jobs(target_p, f"PrinterOfAs_{job_id}")
+
+        if job_id != "DIAG" and job_meta:
+            total_printed = int(job_meta.get("total_pages") or job_meta.get("pages") or 1) * int(job_meta.get("copies") or 1)
+            self.store.record_job_completed(job_meta, total_printed, printer_label)
+
+        if self.active_job_ui and self.active_job_ui.get("id") == job_id:
+            self.active_job_ui = None
+        if self.fault_job and self.fault_job.get("id") == job_id:
+            self.fault_job = None
+        self.operator_pause_requested = False
+        self.auto_paused_reason = ""
+        self.store.update_settings({"operator_paused": False})
+        self.add_log(f"Manually marked #{job_id} as DONE by operator.", "DONE")
+
+        def _cloud_done():
+            if job_id != "DIAG":
+                try:
+                    self._api_json(f"/api/job/{job_id}/status", method="POST", data={"status": "done"})
+                except Exception as e:
+                    self.add_log(f"Cloud mark-done retry needed for #{job_id}: {e}", "WARN")
+            self._safe_heartbeat()
+
+        threading.Thread(target=_cloud_done, daemon=True).start()
+        return True, f"Job #{job_id} marked Done"
 
     def trigger_self_update(self):
         if sys.platform != "win32":
@@ -550,13 +612,15 @@ class PrintAgentController:
         }
 
         printers = spooler_win.list_printers()
-        bw_p = cfg.get("bw_printer") or (printers[0]["name"] if printers else "")
+        bw_p = cfg.get("bw_printer") or self._pick_first_physical_printer(printers)
         if cfg.get("mode") == "sim":
             health_state, health_detail = "sim", "Virtual Simulator (Test mode)"
         elif not cfg.get("setup_completed"):
             health_state, health_detail = "setup_required", "Configure your printer in Settings before enabling Auto-Print"
         elif not bw_p:
-            health_state, health_detail = "offline", "No physical printer detected — connect USB/Wi-Fi printer or use Simulator"
+            virt_names = [p["name"] for p in printers if p.get("is_virtual")]
+            hint = f" (ignoring virtual {', '.join(virt_names[:2])})" if virt_names else ""
+            health_state, health_detail = "offline", f"No physical printer connected{hint} — plug printer or switch to Virtual Simulator"
         else:
             health_state, health_detail = spooler_win.get_printer_health(bw_p)
 
