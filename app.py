@@ -436,7 +436,7 @@ PAGE_TEMPLATE = """<!doctype html>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/editor.css?v=4">
+  <link rel="stylesheet" href="/static/editor.css?v=6">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
@@ -2269,7 +2269,7 @@ PAGE_TEMPLATE = """<!doctype html>
       }
     }
   </script>
-  <script defer src="/static/editor.js?v=6"></script>
+  <script defer src="/static/editor.js?v=8"></script>
 </body>
 </html>
 """
@@ -2385,15 +2385,6 @@ def index():
               </div>
             </div>
           </div>
-
-          <!-- Submit Button -->
-          <button type="submit" class="btn-submit" id="btn-submit" style="display: none;">
-            <span id="btn-submit-text">Continue</span>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="5" y1="12" x2="19" y2="12"></line>
-              <polyline points="12 5 19 12 12 19"></polyline>
-            </svg>
-          </button>
         </form>
 
         <!-- Visual Upload & Optimization Progress Modal -->
@@ -2563,14 +2554,11 @@ def index():
           return;
         }
         const card = document.getElementById('file-selected-card');
-        const submitBtn = document.getElementById('btn-submit');
         if (selectedFiles.length === 0) {
-          card.style.display = 'none';
-          submitBtn.style.display = 'none';
+          if (card) card.style.display = 'none';
           return;
         }
-        card.style.display = 'block';
-        submitBtn.style.display = 'inline-flex';
+        if (card) card.style.display = 'block';
       }
 
       function previewCurrentChosenFiles(event) {
@@ -2665,6 +2653,10 @@ def index():
         event.preventDefault();
         if (selectedFiles.length === 0) {
           alert('Please choose at least one PDF or image file before continuing.');
+          return false;
+        }
+        if (window.MDE) {
+          window.MDE.openPreviewAndPrint();
           return false;
         }
 
@@ -2930,7 +2922,7 @@ def index():
         </div>
       </div>
 
-      <!-- SCREEN 2: Preview & Print (Scrollable Document Preview) -->
+      <!-- SCREEN 2: Unified Preview & Print (Mini Sheet Previews + Print Options + Payment) -->
       <div id="mde-screen-preview" class="mde-screen">
         <header class="mde-topbar">
           <button type="button" id="mde-btn-preview-back" class="mde-icon-btn" aria-label="Back to Upload">
@@ -2940,36 +2932,27 @@ def index():
             <div id="mde-preview-doc-name" class="mde-doc-name">Preview &amp; Print</div>
             <div id="mde-preview-sub" class="mde-save-status">0 sheets</div>
           </div>
-        </header>
-
-        <div class="mde-preview-spec-bar">
-          <span id="mde-preview-spec-pill" class="mde-preview-spec-pill">A4 · Portrait · 1/sheet · B&amp;W</span>
-        </div>
-
-        <div id="mde-preview-scroll-list" class="mde-preview-scroll-list"></div>
-
-        <div class="mde-sticky-summary">
-          <div class="mde-summary-row">
-            <span id="mde-preview-summary-meta" class="mde-summary-meta">Ready to configure print settings</span>
-            <span id="mde-preview-summary-pages" class="mde-summary-meta" style="color:var(--accent); font-weight:700;">0 pages</span>
-          </div>
-          <button type="button" id="mde-btn-go-settings" class="mde-primary-cta">Continue to Print Settings →</button>
-        </div>
-      </div>
-
-      <!-- SCREEN 3: Mobile Print Settings -->
-      <div id="mde-screen-settings" class="mde-screen">
-        <header class="mde-topbar">
-          <button type="button" id="mde-btn-settings-back" class="mde-icon-btn" aria-label="Back to Preview">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          <button type="button" id="mde-btn-fullscreen-preview" class="mde-pill-btn is-accent" style="flex-shrink: 0;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+            Full Screen
           </button>
-          <div class="mde-title-wrap">
-            <div class="mde-doc-name">Print Settings</div>
-            <div class="mde-save-status">Customize layout &amp; copies</div>
-          </div>
         </header>
 
-        <div class="mde-settings-scroll">
+        <div class="mde-settings-scroll" id="mde-preview-options-scroll">
+          <!-- Mini Sheet Previews Card -->
+          <div class="mde-setting-card">
+            <div class="mde-setting-label" style="margin-bottom: 8px; gap: 8px; flex-wrap: wrap;">
+              <span>Mini Sheet Previews</span>
+              <span id="mde-preview-spec-pill" class="mde-preview-spec-pill">A4 · Portrait · 1/sheet · B&amp;W</span>
+            </div>
+            <div id="mde-mini-sheets-strip" class="mde-confirm-sheets-strip"></div>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
+              <span id="mde-preview-summary-meta" class="mde-summary-meta">Tap any sheet for full screen preview</span>
+              <button type="button" id="mde-btn-fullscreen-link" class="mde-pill-btn" style="min-height: 36px;">Full Screen Preview ↗</button>
+            </div>
+          </div>
+
+          <!-- Paper Size -->
           <div class="mde-setting-card">
             <div class="mde-setting-label"><span>Paper Size</span></div>
             <div class="mde-seg-group">
@@ -2979,6 +2962,7 @@ def index():
             </div>
           </div>
 
+          <!-- Colour -->
           <div class="mde-setting-card">
             <div class="mde-setting-label"><span>Colour</span></div>
             <div class="mde-seg-group">
@@ -2987,6 +2971,7 @@ def index():
             </div>
           </div>
 
+          <!-- Printing Sides -->
           <div class="mde-setting-card">
             <div class="mde-setting-label"><span>Printing Sides</span></div>
             <div class="mde-seg-group">
@@ -2995,6 +2980,7 @@ def index():
             </div>
           </div>
 
+          <!-- Orientation -->
           <div class="mde-setting-card">
             <div class="mde-setting-label"><span>Orientation</span></div>
             <div class="mde-seg-group">
@@ -3003,6 +2989,7 @@ def index():
             </div>
           </div>
 
+          <!-- Copies -->
           <div class="mde-setting-card">
             <div class="mde-setting-label"><span>Copies</span><span>1 – 20</span></div>
             <div class="mde-stepper">
@@ -3012,6 +2999,7 @@ def index():
             </div>
           </div>
 
+          <!-- Pages Per Sheet -->
           <div class="mde-setting-card">
             <div class="mde-setting-label"><span>Pages Per Sheet</span></div>
             <div class="mde-seg-group" style="grid-template-columns: repeat(4, 1fr);">
@@ -3022,6 +3010,7 @@ def index():
             </div>
           </div>
 
+          <!-- Paper Quality -->
           <div class="mde-setting-card">
             <div class="mde-setting-label"><span>Paper Quality</span></div>
             <div class="mde-seg-group">
@@ -3031,49 +3020,29 @@ def index():
           </div>
         </div>
 
+        <!-- Sticky Bottom Payment Action -->
         <div class="mde-sticky-summary">
           <div class="mde-summary-row">
-            <span id="mde-settings-summary-meta" class="mde-summary-meta">1 page × 1 copy</span>
+            <span id="mde-settings-summary-meta" class="mde-summary-meta">1 sheet × 1 copy</span>
             <span id="mde-settings-summary-price" class="mde-summary-price">{{ cur }}0.00</span>
           </div>
-          <button type="button" id="mde-btn-preview-confirm" class="mde-primary-cta">Preview &amp; Confirm →</button>
+          <button type="button" id="mde-btn-confirm-order" class="mde-primary-cta">Proceed to Payment →</button>
         </div>
       </div>
+    </dialog>
 
-      <!-- SCREEN 3: Final Print Preview & Confirmation -->
-      <div id="mde-screen-confirm" class="mde-screen">
-        <header class="mde-topbar">
-          <button type="button" id="mde-btn-confirm-back" class="mde-icon-btn" aria-label="Back to Settings">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
-          </button>
-          <div class="mde-title-wrap">
-            <div class="mde-doc-name">Final Print Preview</div>
-            <div class="mde-save-status">Review before payment</div>
-          </div>
-        </header>
-
-        <div class="mde-settings-scroll">
-          <div class="mde-setting-card">
-            <div class="mde-setting-label"><span>Actual Print Sheet Preview</span><span id="mde-confirm-sheets-label"></span></div>
-            <div id="mde-confirm-sheets-strip" class="mde-confirm-sheets-strip"></div>
-          </div>
-          <div class="mde-setting-card">
-            <table class="mde-confirm-table">
-              <tbody id="mde-confirm-summary-body"></tbody>
-            </table>
-          </div>
+    <!-- Full-Screen Sheet Preview Dialog -->
+    <dialog id="mde-fullscreen-preview-dialog" class="mde-sheet-dialog is-fullscreen" aria-labelledby="mde-fs-preview-title">
+      <div class="mde-sheet-header">
+        <div style="min-width: 0;">
+          <h2 id="mde-fs-preview-title" class="mde-sheet-title">Full Screen Preview</h2>
+          <div id="mde-fs-preview-spec" style="font-size: 12px; color: var(--accent); font-weight: 700; margin-top: 2px;"></div>
         </div>
-
-        <div class="mde-sticky-summary">
-          <div class="mde-summary-row">
-            <span class="mde-summary-meta" style="font-weight:700; color:#FFFFFF;">Estimated Total Cost</span>
-            <span id="mde-confirm-total-price" class="mde-summary-price">{{ cur }}0.00</span>
-          </div>
-          <div class="mde-btn-row">
-            <button type="button" id="mde-btn-edit-settings" class="mde-secondary-cta">Edit Settings</button>
-            <button type="button" id="mde-btn-confirm-order" class="mde-primary-cta">Confirm Print Order</button>
-          </div>
-        </div>
+        <button type="button" id="mde-fs-preview-close" class="mde-pill-btn is-accent">Done</button>
+      </div>
+      <div id="mde-fullscreen-sheets-list" class="mde-preview-scroll-list"></div>
+      <div class="mde-sheet-footer">
+        <button type="button" id="mde-fs-preview-back-btn" class="mde-primary-cta">Back to Print Options</button>
       </div>
     </dialog>
 

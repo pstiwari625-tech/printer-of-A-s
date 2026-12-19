@@ -224,8 +224,6 @@
     const card = document.getElementById('file-selected-card');
     const listContainer = document.getElementById('file-list-container');
     const summaryText = document.getElementById('file-summary-text');
-    const submitBtn = document.getElementById('btn-submit');
-    const submitText = document.getElementById('btn-submit-text');
     const dropzoneText = document.getElementById('dropzone-main-text');
     const docHeader = document.getElementById('mde-upload-doc-header');
     if (!card || !listContainer) return;
@@ -233,13 +231,11 @@
     const files = state.sourceFilesMeta;
     if (!files || files.length === 0) {
       card.style.display = 'none';
-      if (submitBtn) submitBtn.style.display = 'none';
       if (dropzoneText) dropzoneText.textContent = 'Click to choose PDFs or images, or drag them here';
       return;
     }
 
     card.style.display = 'block';
-    if (submitBtn) submitBtn.style.display = 'inline-flex';
     if (dropzoneText) dropzoneText.textContent = '+ Drop or click to add more files';
 
     let totalBytes = 0;
@@ -315,11 +311,6 @@
       summaryText.textContent = state.editedFile
         ? `${state.editedSummary || 'Edited PDF ready'} (${formatBytes(state.editedFile.size)})`
         : `${docLabel} · ${readingAny ? '...' : totalPages + ' pages'} (${formatBytes(totalBytes)})`;
-    }
-    if (submitText) {
-      submitText.textContent = state.editedFile
-        ? 'Continue to Checkout'
-        : `Continue with ${docLabel}`;
     }
   }
 
@@ -455,6 +446,7 @@
       const slice = activePages.slice(sheetIdx * perSheet, (sheetIdx + 1) * perSheet);
       const card = document.createElement('div');
       card.className = cardClass;
+      card.dataset.sheetIdx = String(sheetIdx);
 
       const canvas = document.createElement('canvas');
       canvas.width = sheetW;
@@ -518,13 +510,13 @@
 
   function renderPreviewAndPrintScreen() {
     const activePages = state.pages.filter(p => p.selected);
-    const listEl = document.getElementById('mde-preview-scroll-list');
+    const stripEl = document.getElementById('mde-mini-sheets-strip');
     const titleEl = document.getElementById('mde-preview-doc-name');
     const subEl = document.getElementById('mde-preview-sub');
     const specPillEl = document.getElementById('mde-preview-spec-pill');
     const metaEl = document.getElementById('mde-preview-summary-meta');
-    const pagesBadgeEl = document.getElementById('mde-preview-summary-pages');
-    const goSettingsBtn = document.getElementById('mde-btn-go-settings');
+    const fsBtn = document.getElementById('mde-btn-fullscreen-preview');
+    const fsLinkBtn = document.getElementById('mde-btn-fullscreen-link');
 
     const s = state.printSettings;
     const perSheet = s.pagesPerSheet || 1;
@@ -538,19 +530,59 @@
     const pageLabel = `${activePages.length} ${activePages.length === 1 ? 'page' : 'pages'}`;
     if (subEl) subEl.textContent = perSheet > 1 ? `${sheetLabel} (${pageLabel})` : `${pageLabel} ready`;
     if (specPillEl) {
-      specPillEl.textContent = `${s.paperSize} · ${s.orientation === 'landscape' ? 'Landscape' : 'Portrait'} · ${perSheet}/sheet · ${s.color === 'color' ? 'Full Colour' : 'Black & White'}`;
+      specPillEl.textContent = `${s.paperSize} · ${s.orientation === 'landscape' ? 'Landscape' : 'Portrait'} · ${perSheet}/sheet · ${s.color === 'color' ? 'Full Colour' : 'B&W'}`;
     }
-    if (metaEl) metaEl.textContent = hasPageEditsOrSelection() ? formatSelectedPagesSummary() : 'Showing actual printed page layout';
-    if (pagesBadgeEl) pagesBadgeEl.textContent = perSheet > 1 ? sheetLabel : pageLabel;
-    if (goSettingsBtn) goSettingsBtn.disabled = activePages.length === 0;
+    if (metaEl) {
+      metaEl.textContent = hasPageEditsOrSelection()
+        ? `${formatSelectedPagesSummary()} · Tap any sheet for full screen`
+        : 'Tap any sheet for full screen preview';
+    }
+    if (fsBtn) fsBtn.disabled = activePages.length === 0;
+    if (fsLinkBtn) fsLinkBtn.disabled = activePages.length === 0;
 
-    const targetW = Math.min(720, Math.max(460, ((listEl ? listEl.clientWidth : 375) - 32) * 1.4));
-    renderSheetPreviewList(listEl, activePages, {
+    if (stripEl) {
+      renderSheetPreviewList(stripEl, activePages, {
+        cardClass: 'mde-confirm-sheet-card',
+        sheetPixelWidth: 300,
+        showBadge: true,
+        applyPrintColor: true,
+      });
+    }
+    syncPrintSettingsUI();
+  }
+
+  async function openFullscreenSheetPreview(focusSheetIdx = 0) {
+    const activePages = state.pages.filter(p => p.selected);
+    if (activePages.length === 0) return;
+
+    const fsDlg = document.getElementById('mde-fullscreen-preview-dialog');
+    const listEl = document.getElementById('mde-fullscreen-sheets-list');
+    const specEl = document.getElementById('mde-fs-preview-spec');
+    if (!fsDlg || !listEl) return;
+
+    const s = state.printSettings;
+    const perSheet = s.pagesPerSheet || 1;
+    const totalSheets = Math.max(1, Math.ceil(activePages.length / perSheet));
+    if (specEl) {
+      specEl.textContent = `${totalSheets} ${totalSheets === 1 ? 'sheet' : 'sheets'} · ${s.paperSize} · ${s.orientation === 'landscape' ? 'Landscape' : 'Portrait'} · ${perSheet}/sheet · ${s.color === 'color' ? 'Full Colour' : 'Black & White'}`;
+    }
+
+    if (!fsDlg.open) fsDlg.showModal();
+
+    const targetW = Math.min(720, Math.max(460, ((listEl.clientWidth || 375) - 32) * 1.4));
+    await renderSheetPreviewList(listEl, activePages, {
       cardClass: 'mde-preview-page-card',
       sheetPixelWidth: targetW,
       showBadge: true,
       applyPrintColor: true,
     });
+
+    if (focusSheetIdx > 0) {
+      const targetCard = listEl.querySelector(`.mde-preview-page-card[data-sheet-idx="${focusSheetIdx}"]`);
+      if (targetCard) {
+        targetCard.scrollIntoView({ behavior: 'auto', block: 'start' });
+      }
+    }
   }
 
   function loadImageElement(file) {
@@ -598,16 +630,12 @@
 
   function switchEditorScreen(screenName) {
     state.activeScreen = screenName;
-    ['editor', 'preview', 'settings', 'confirm'].forEach(name => {
+    ['editor', 'preview'].forEach(name => {
       const el = document.getElementById(`mde-screen-${name}`);
       if (el) el.classList.toggle('is-active', name === screenName);
     });
     if (screenName === 'preview') {
       renderPreviewAndPrintScreen();
-    } else if (screenName === 'settings') {
-      syncPrintSettingsUI();
-    } else if (screenName === 'confirm') {
-      renderFinalConfirmation();
     }
   }
 
@@ -1703,7 +1731,7 @@
 
   function syncPrintSettingsUI() {
     const s = state.printSettings;
-    document.querySelectorAll('#mde-screen-settings [data-setting]').forEach(btn => {
+    document.querySelectorAll('#mde-screen-preview [data-setting]').forEach(btn => {
       const key = btn.dataset.setting;
       const val = btn.dataset.value;
       btn.classList.toggle('is-active', String(s[key]) === String(val));
@@ -1715,6 +1743,7 @@
     const { pricing, selectedCount, effectiveSheets, unitRate, total } = computePrintTotals();
     const metaEl = document.getElementById('mde-settings-summary-meta');
     const priceEl = document.getElementById('mde-settings-summary-price');
+    const confirmBtn = document.getElementById('mde-btn-confirm-order');
     const nupNote = s.pagesPerSheet > 1
       ? `${selectedCount} pages → ${effectiveSheets} sheet${effectiveSheets === 1 ? '' : 's'} (${s.pagesPerSheet}/sheet)`
       : `${selectedCount} ${selectedCount === 1 ? 'page' : 'pages'}`;
@@ -1722,6 +1751,7 @@
 
     if (metaEl) metaEl.textContent = `${nupNote} × ${s.copies} ${s.copies === 1 ? 'copy' : 'copies'} · ${modeNote} (${pricing.currency}${unitRate}/pg)`;
     if (priceEl) priceEl.textContent = `${pricing.currency}${total.toFixed(2)}`;
+    if (confirmBtn) confirmBtn.disabled = selectedCount === 0;
   }
 
   function formatSelectedPagesSummary() {
@@ -1744,47 +1774,6 @@
     }
     ranges.push(start === prev ? `${start}` : `${start}–${prev}`);
     return `Pages ${ranges.join(', ')} (${nums.length})`;
-  }
-
-  function renderFinalConfirmation() {
-    const s = state.printSettings;
-    const activePages = state.pages.filter(p => p.selected);
-    const { pricing, selectedCount, effectiveSheets, total } = computePrintTotals();
-    const docName = state.sourceFilesMeta.length === 1
-      ? state.sourceFilesMeta[0].name
-      : `${state.sourceFilesMeta[0].name} (+${state.sourceFilesMeta.length - 1} more)`;
-
-    const stripEl = document.getElementById('mde-confirm-sheets-strip');
-    const sheetsLabelEl = document.getElementById('mde-confirm-sheets-label');
-    if (sheetsLabelEl) {
-      sheetsLabelEl.textContent = `${effectiveSheets} ${effectiveSheets === 1 ? 'sheet' : 'sheets'} · ${s.paperSize} ${s.orientation === 'landscape' ? 'Landscape' : 'Portrait'}`;
-    }
-    if (stripEl) {
-      renderSheetPreviewList(stripEl, activePages, {
-        cardClass: 'mde-confirm-sheet-card',
-        sheetPixelWidth: 300,
-        showBadge: true,
-        applyPrintColor: true,
-      });
-    }
-
-    const tableBody = document.getElementById('mde-confirm-summary-body');
-    if (tableBody) {
-      const rows = [
-        ['Document', docName],
-        ['Selected Pages', formatSelectedPagesSummary()],
-        ['Printed Pages', s.pagesPerSheet > 1 ? `${effectiveSheets} (${selectedCount} pages @ ${s.pagesPerSheet}/sheet)` : `${effectiveSheets}`],
-        ['Paper Size', s.paperSize],
-        ['Colour', s.color === 'color' ? 'Full Colour' : 'Black & White'],
-        ['Sides', s.sides === 'double' ? 'Double-sided (Duplex)' : 'Single-sided'],
-        ['Orientation', s.orientation === 'landscape' ? 'Landscape' : 'Portrait'],
-        ['Paper Quality', s.quality === 'high' ? 'High' : 'Normal'],
-        ['Copies', `${s.copies}`],
-      ];
-      tableBody.innerHTML = rows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join('');
-    }
-    const priceEl = document.getElementById('mde-confirm-total-price');
-    if (priceEl) priceEl.textContent = `${pricing.currency}${total.toFixed(2)}`;
   }
 
   // ---------- Real Export via pdf-lib & Canvas ----------
@@ -2114,7 +2103,7 @@
     } finally {
       if (confirmBtn) {
         confirmBtn.disabled = false;
-        confirmBtn.textContent = 'Confirm Print Order';
+        confirmBtn.textContent = 'Proceed to Payment →';
       }
     }
   }
@@ -2196,9 +2185,19 @@
     // Done inside Edit Document -> Save & return to Upload Card
     document.getElementById('mde-btn-editor-done')?.addEventListener('click', saveEditsToUploadCard);
 
-    // Preview & Print navigation
+    // Preview & Print navigation & full-screen preview
     document.getElementById('mde-btn-preview-back')?.addEventListener('click', () => dlg.close());
-    document.getElementById('mde-btn-go-settings')?.addEventListener('click', () => switchEditorScreen('settings'));
+    document.getElementById('mde-btn-fullscreen-preview')?.addEventListener('click', () => openFullscreenSheetPreview(0));
+    document.getElementById('mde-btn-fullscreen-link')?.addEventListener('click', () => openFullscreenSheetPreview(0));
+    document.getElementById('mde-mini-sheets-strip')?.addEventListener('click', (e) => {
+      const card = e.target.closest('.mde-confirm-sheet-card');
+      if (!card) return;
+      const idx = parseInt(card.dataset.sheetIdx || '0', 10);
+      openFullscreenSheetPreview(Number.isFinite(idx) ? idx : 0);
+    });
+    const fsDlg = document.getElementById('mde-fullscreen-preview-dialog');
+    document.getElementById('mde-fs-preview-close')?.addEventListener('click', () => fsDlg?.close());
+    document.getElementById('mde-fs-preview-back-btn')?.addEventListener('click', () => fsDlg?.close());
 
     // Crop controls
     setupCropInteractions();
@@ -2292,13 +2291,18 @@
     document.getElementById('mde-pages-apply')?.addEventListener('click', applyPagesSelection);
     document.getElementById('mde-pages-close')?.addEventListener('click', () => document.getElementById('mde-pages-dialog').close());
 
-    // Print Settings controls
-    document.querySelectorAll('#mde-screen-settings [data-setting]').forEach(btn => {
+    // Unified Preview & Print settings + payment action
+    const visualKeys = new Set(['paperSize', 'color', 'orientation', 'pagesPerSheet']);
+    document.querySelectorAll('#mde-screen-preview [data-setting]').forEach(btn => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.setting;
         const val = btn.dataset.value;
         state.printSettings[key] = (key === 'pagesPerSheet') ? parseInt(val, 10) : val;
-        syncPrintSettingsUI();
+        if (visualKeys.has(key)) {
+          renderPreviewAndPrintScreen();
+        } else {
+          syncPrintSettingsUI();
+        }
       });
     });
     document.getElementById('mde-copies-minus')?.addEventListener('click', () => {
@@ -2309,12 +2313,6 @@
       state.printSettings.copies = Math.min(20, state.printSettings.copies + 1);
       syncPrintSettingsUI();
     });
-    document.getElementById('mde-btn-settings-back')?.addEventListener('click', () => switchEditorScreen('preview'));
-    document.getElementById('mde-btn-preview-confirm')?.addEventListener('click', () => switchEditorScreen('confirm'));
-
-    // Final Confirmation screen controls
-    document.getElementById('mde-btn-confirm-back')?.addEventListener('click', () => switchEditorScreen('settings'));
-    document.getElementById('mde-btn-edit-settings')?.addEventListener('click', () => switchEditorScreen('settings'));
     document.getElementById('mde-btn-confirm-order')?.addEventListener('click', confirmPrintOrderFromEditor);
 
     setupPreviewGestures();
